@@ -69,9 +69,8 @@
     },
     "nsis": {
       "artifactName": "PlatsSok-AI-Setup-${version}.exe",
-      "oneClick": false,
+      "oneClick": true,
       "perMachine": false,
-      "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "PlatsSök AI"

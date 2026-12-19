@@ -216,7 +216,7 @@ export class AppUpdater {
       return { ok: false, reason: 'Ingen nedladdad uppdatering redo.' };
     }
     setImmediate(() => {
-      autoUpdater.quitAndInstall(false, true);
+      autoUpdater.quitAndInstall(true, true);
     });
     return { ok: true };
   }
