@@ -12,6 +12,7 @@ import {
   generateTailoredCoverLetter,
   rankJobsWithAI,
   scanMissingQuestionsWithAI,
+  solveFormQuestionsWithAI,
   getCachedModel,
   cleanApiKey
 } from './gemini-service.js';
@@ -23,6 +24,11 @@ import {
 } from './auto-apply-bot.js';
 import { createFormattedPdfBase64 } from './pdf-generator.js';
 import { AppUpdater } from './updater.js';
+import {
+  IssueReporter,
+  resolveDefaultInboxDir,
+  shouldAutoReportFailure
+} from './issue-reporter.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -32,6 +38,7 @@ let mainWindow = null;
 let storage = null;
 let autoEngine = null;
 let appUpdater = null;
+let issueReporter = null;
 
 // Ensure dev mode and packaged Windows installer always share the exact same %APPDATA%\PlatsSök AI folder
 app.setName('PlatsSök AI');
@@ -322,6 +329,60 @@ function registerIpcHandlers() {
   ipcMain.handle('updater:check', () => appUpdater.checkForUpdates({ manual: true }));
   ipcMain.handle('updater:install', () => appUpdater.quitAndInstall());
 
+  // Diagnostic Issue Forwarding (Antigravity Inbox)
+  ipcMain.handle('issues:status', () => {
+    const settings = storage.loadSettings();
+    return {
+      inboxDir: issueReporter.inboxDir,
+      pendingDir: issueReporter.pendingDir,
+      pendingCount: issueReporter.listPending().length,
+      autoReportIssues: settings.autoReportIssues !== false
+    };
+  });
+
+  ipcMain.handle('issues:open-folder', async () => {
+    issueReporter.ensureDirs();
+    await shell.openPath(issueReporter.pendingDir);
+    return { ok: true };
+  });
+
+  ipcMain.handle('issues:report-job', (_event, jobId) => {
+    const list = storage.loadAppliedJobs();
+    const item = list.find((x) => x.jobId === jobId);
+    if (!item) {
+      return { ok: false, error: 'Hittade inte ansökan i historiken.' };
+    }
+    const saved = issueReporter.saveReport({
+      appVersion: app.getVersion() || '4.0.0',
+      engineVersion: ENGINE_VERSION,
+      job: {
+        jobId: item.jobId,
+        headline: item.headline,
+        employer: item.employer,
+        municipality: item.municipality || '',
+        url: item.url
+      },
+      result: {
+        status: item.status,
+        statusLabel: item.statusLabel,
+        errorReason: item.errorReason,
+        steps: item.steps || [],
+        unansweredQuestions: item.unansweredQuestions || [],
+        formSnapshot: item.formSnapshot || []
+      },
+      screenshotPath: item.screenshotPath || ''
+    });
+    storage.upsertAppliedJob({
+      ...item,
+      issueReportPath: saved.jsonPath
+    });
+    return {
+      ok: true,
+      ...saved,
+      appliedJobs: storage.loadAppliedJobs()
+    };
+  });
+
   ipcMain.handle('bot:apply-single', async (_event, { job, coverLetter, forceHeadless, forceShowBrowser } = {}) => {
     const profile = storage.loadProfile();
     const settings = storage.loadSettings();
@@ -390,7 +451,17 @@ function registerIpcHandlers() {
         salesAndServiceExperience: profile.salesServiceExp || '3-Längre än 1 år',
         groceryExperience: profile.groceryExp || '1-Ingen erfarenhet'
       },
-      customQA: profile.customQA || []
+      customQA: profile.customQA || [],
+      solveQuestionsWithAI: (questions) =>
+        solveFormQuestionsWithAI(
+          questions,
+          {
+            jobTitle: job?.headline || '',
+            employer: job?.employer?.name || '',
+            jobCity: job?.workplace_address?.municipality || job?.workplace_address?.region || ''
+          },
+          profile
+        )
     };
 
     const result = await autoEngine.run(payload, {
@@ -414,10 +485,44 @@ function registerIpcHandlers() {
           ? 'manual'
           : 'failed';
 
+    let issueReport = null;
+    if (
+      settings.autoReportIssues !== false &&
+      shouldAutoReportFailure({
+        status,
+        requiresManual: result.requiresManual,
+        cancelled: result.cancelled
+      })
+    ) {
+      try {
+        issueReport = issueReporter.saveReport({
+          appVersion: app.getVersion() || '4.0.0',
+          engineVersion: ENGINE_VERSION,
+          job: {
+            jobId: job?.id || `job-${Date.now()}`,
+            headline: job?.headline || 'Jobbannons',
+            employer: job?.employer?.name || '',
+            municipality: job?.workplace_address?.municipality || '',
+            url: applyUrl
+          },
+          result: {
+            status,
+            statusLabel: result.statusLabel,
+            errorReason: result.error || 'Boten kunde inte slutföra ansökan.',
+            steps: result.steps || [],
+            unansweredQuestions: result.unansweredQuestions || [],
+            formSnapshot: result.formSnapshot || []
+          },
+          screenshotBase64: result.screenshotBase64 || ''
+        });
+      } catch {}
+    }
+
     const record = storage.upsertAppliedJob({
       jobId: job?.id || `job-${Date.now()}`,
       headline: job?.headline || 'Jobbannons',
       employer: job?.employer?.name || '',
+      municipality: job?.workplace_address?.municipality || '',
       url: applyUrl,
       appliedAt: new Date().toISOString(),
       status,
@@ -426,6 +531,8 @@ function registerIpcHandlers() {
       steps: result.steps || [],
       screenshotBase64: result.screenshotBase64 || '',
       unansweredQuestions: result.unansweredQuestions || [],
+      formSnapshot: result.formSnapshot || [],
+      issueReportPath: issueReport?.jsonPath || '',
       coverLetter: finalLetter
     });
 
@@ -435,6 +542,7 @@ function registerIpcHandlers() {
       statusLabel: result.statusLabel,
       errorReason: record.errorReason,
       requiresManual: !!result.requiresManual,
+      issueReport,
       record,
       appliedJobs: storage.loadAppliedJobs()
     };
@@ -450,6 +558,16 @@ app.on('second-instance', () => {
 
 app.whenReady().then(() => {
   storage = new DesktopStorage(app.getPath('userData'), { safeStorage });
+  const initSettings = storage.loadSettings();
+  const inboxDir =
+    initSettings.issueInboxDir ||
+    resolveDefaultInboxDir({
+      rootDir: ROOT_DIR,
+      documentsDir: app.getPath('documents'),
+      userDataDir: app.getPath('userData'),
+      isPackaged: app.isPackaged
+    });
+  issueReporter = new IssueReporter(inboxDir);
   autoEngine = new AutoApplyEngine(storage.sessionFile);
   appUpdater = new AppUpdater({
     onStatusChange: (status) => {

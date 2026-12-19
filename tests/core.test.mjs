@@ -4,13 +4,26 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import http from 'node:http';
 import { createFormattedPdfBuffer, wrapTextToLines } from '../src/main/pdf-generator.js';
 import { isJobRealisticForProfile } from '../src/main/cv-filter.js';
 import { buildJobSearchParams, deduplicateJobs, classifyApplicationMethod } from '../src/main/jobtech-service.js';
-import { parseGeminiJson } from '../src/main/gemini-service.js';
-import { decideBooleanAnswer, matchSelectAnswer, makeShortName, detectBrowserEngine } from '../src/main/auto-apply-bot.js';
+import { parseGeminiJson, normalizeAiFormAnswers } from '../src/main/gemini-service.js';
+import {
+  AutoApplyEngine,
+  decideBooleanAnswer,
+  matchSelectAnswer,
+  matchCustomQAForOptions,
+  makeShortName,
+  detectBrowserEngine
+} from '../src/main/auto-apply-bot.js';
 import { DesktopStorage } from '../src/main/storage.js';
 import { compareSemver } from '../src/main/semver.js';
+import {
+  IssueReporter,
+  sanitizeText,
+  shouldAutoReportFailure
+} from '../src/main/issue-reporter.js';
 
 test('PDF generator preserves Swedish åäöÅÄÖ via WinAnsiEncoding and wraps long paragraphs across pages', () => {
   const longPara =
@@ -148,4 +161,189 @@ test('SemVer comparator handles release version ordering accurately', () => {
   assert.equal(compareSemver('v4.0.12', '4.0.2'), 1);
   assert.equal(compareSemver('4.0.0', '4.0.0'), 0);
   assert.equal(compareSemver('4.0.1', '4.1.0'), -1);
+});
+
+test('Custom Q&A option matching and AI form answer normalization handle multi-select checkboxes and age brackets', () => {
+  const qaHit = matchCustomQAForOptions(
+    'Vilken åldersgrupp tillhör du?*',
+    ['Under 18 år', '18-19 år', '20 år eller äldre'],
+    [{ q: 'Vilken åldersgrupp tillhör du?', a: '20 år eller äldre' }]
+  );
+  assert.deepEqual(qaHit, { matched: true, indices: [2], textValue: '' });
+
+  const questions = [
+    { id: 'q_0', type: 'checkbox-group', required: true, options: ['April - September', 'Maj - Augusti', 'Mitten av juni - Mitten av augusti'] },
+    { id: 'q_1', type: 'radio', required: true, options: ['Under 18 år', '18-19 år', '20 år eller äldre'] },
+    { id: 'q_2', type: 'radio', required: true, options: ['Ja', 'Nej'] }
+  ];
+  const normalized = normalizeAiFormAnswers(
+    [
+      { id: 'q_0', status: 'answered', selectedOptionIndices: [0, 1, 2], reason: 'Flexibel' },
+      { id: 'q_1', status: 'answered', selectedOptionIndices: [2, 1], reason: '23 år' },
+      { id: 'q_2', status: 'unknown', selectedOptionIndices: [], reason: 'Annan ort' }
+    ],
+    questions
+  );
+  assert.deepEqual(normalized.get('q_0').selectedOptionIndices, [0, 1, 2]);
+  assert.deepEqual(normalized.get('q_1').selectedOptionIndices, [2]); // radio clamped to single choice
+  assert.equal(normalized.get('q_2').status, 'unknown');
+});
+
+test('IssueReporter scrubs PII/secrets and filters BankID/CAPTCHA from auto-reporting', () => {
+  const scrubbed = sanitizeText(
+    'Kontakt: test.user@example.com tel 070-123 45 67 pnr 19990101-1234 key AIzaSyA12345678901234567890'
+  );
+  assert.ok(!scrubbed.includes('test.user@example.com'));
+  assert.ok(!scrubbed.includes('070-123 45 67'));
+  assert.ok(!scrubbed.includes('19990101-1234'));
+  assert.ok(!scrubbed.includes('AIzaSyA'));
+
+  assert.equal(shouldAutoReportFailure({ status: 'failed', requiresManual: false, cancelled: false }), true);
+  assert.equal(shouldAutoReportFailure({ status: 'manual', requiresManual: true, cancelled: false }), false);
+  assert.equal(shouldAutoReportFailure({ status: 'failed', requiresManual: false, cancelled: true }), false);
+
+  const tmpInbox = fs.mkdtempSync(path.join(os.tmpdir(), 'platssok-inbox-'));
+  try {
+    const reporter = new IssueReporter(tmpInbox);
+    const saved = reporter.saveReport({
+      job: { id: 'fc-1', headline: 'Receptionist', employer: 'First Camp', url: 'https://career.firstcamp.se/jobs/1' },
+      result: { status: 'failed', errorReason: 'Måste anges', steps: ['Öppnade sida'] },
+      screenshotBase64: Buffer.from('fakejpg').toString('base64')
+    });
+    assert.ok(fs.existsSync(saved.jsonPath));
+    assert.ok(fs.existsSync(saved.screenshotPath));
+    assert.equal(reporter.listPending().length, 1);
+  } finally {
+    fs.rmSync(tmpInbox, { recursive: true, force: true });
+  }
+});
+
+test('AutoApplyEngine solves First Camp multi-checkbox & age-group form via Hybrid AI and stops safely on required unknowns', async (t) => {
+  if (!detectBrowserEngine().available) {
+    t.skip('No local Chromium/Edge/Chrome available in this environment');
+    return;
+  }
+
+  const formHtml = `<!DOCTYPE html>
+  <html lang="sv"><body>
+    <form id="app-form" novalidate>
+      <input type="text" name="first_name" placeholder="Förnamn" />
+      <input type="email" name="email" placeholder="E-post" />
+
+      <fieldset class="question">
+        <legend>Kan du uttrycka dig obehindrat i tal och skrift på svenska och engelska?*</legend>
+        <label><input type="radio" name="lang" value="ja"> Ja</label>
+        <label><input type="radio" name="lang" value="nej"> Nej</label>
+      </fieldset>
+
+      <fieldset class="question">
+        <legend>Kan du arbeta oregelbundna tider, inklusive kvällar och helger?*</legend>
+        <label><input type="radio" name="shifts" value="ja"> Ja</label>
+        <label><input type="radio" name="shifts" value="nej"> Nej</label>
+      </fieldset>
+
+      <fieldset class="question">
+        <legend>Vilken period har du möjlighet att arbeta?*</legend>
+        <label><input type="checkbox" name="period" value="apr_sep"> April - September</label>
+        <label><input type="checkbox" name="period" value="maj_aug"> Maj - Augusti</label>
+        <label><input type="checkbox" name="period" value="jun_aug"> Mitten av juni - Mitten av augusti</label>
+      </fieldset>
+
+      <fieldset class="question">
+        <legend>Vissa tjänster har en åldersgräns på 18 eller 20 år. Vilken åldersgrupp tillhör du?*</legend>
+        <label><input type="radio" name="age_group" value="u18"> Under 18 år</label>
+        <label><input type="radio" name="age_group" value="18_19"> 18-19 år</label>
+        <label><input type="radio" name="age_group" value="20plus"> 20 år eller äldre</label>
+      </fieldset>
+
+      <fieldset class="question">
+        <legend>Bor du på orten, eller kan ordna eget boende på orten du söker till?*</legend>
+        <label><input type="radio" name="housing" value="ja"> Ja</label>
+        <label><input type="radio" name="housing" value="nej"> Nej</label>
+      </fieldset>
+
+      <button type="submit">Skicka ansökan</button>
+    </form>
+    <div id="result"></div>
+    <script>
+      document.getElementById('app-form').addEventListener('submit', (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        const ok = fd.get('lang') === 'ja'
+          && fd.get('shifts') === 'ja'
+          && fd.getAll('period').length >= 1
+          && fd.get('age_group') === '20plus'
+          && fd.get('housing') === 'ja';
+        document.getElementById('result').innerText = ok ? 'Tack för din ansökan!' : 'Måste anges';
+      });
+    </script>
+  </body></html>`;
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(formHtml);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const engine = new AutoApplyEngine(null);
+
+  try {
+    // Scenario 1: AI solves multi-checkbox + age bracket + housing -> submits and confirms!
+    const res1 = await engine.run({
+      url: `http://127.0.0.1:${port}/`,
+      firstName: 'Anna',
+      fullName: 'Anna Lindqvist',
+      applicantEmail: 'anna@example.com',
+      autoSubmit: true,
+      headless: true,
+      facts: { license: 'Inget körkort', forklift: 'Inget truckkort' },
+      customQA: [],
+      solveQuestionsWithAI: async (questions) => {
+        const answers = new Map();
+        for (const q of questions) {
+          if (q.question.includes('period')) {
+            answers.set(q.id, { id: q.id, status: 'answered', selectedOptionIndices: [0, 1, 2], textValue: '' });
+          } else if (q.question.includes('åldersgrupp')) {
+            answers.set(q.id, { id: q.id, status: 'answered', selectedOptionIndices: [2], textValue: '' });
+          } else if (q.question.includes('boende')) {
+            answers.set(q.id, { id: q.id, status: 'answered', selectedOptionIndices: [0], textValue: '' });
+          }
+        }
+        return { answers, model: 'mock-gemini', error: '' };
+      }
+    });
+    assert.equal(res1.confirmed, true, `Expected confirmed submit, got: ${res1.error}`);
+    assert.equal(res1.submitted, true);
+
+    // Scenario 2: AI marks housing as genuinely unknown -> bot stops safely before Submit!
+    const res2 = await engine.run({
+      url: `http://127.0.0.1:${port}/`,
+      firstName: 'Anna',
+      fullName: 'Anna Lindqvist',
+      applicantEmail: 'anna@example.com',
+      autoSubmit: true,
+      headless: true,
+      facts: { license: 'Inget körkort', forklift: 'Inget truckkort' },
+      customQA: [],
+      solveQuestionsWithAI: async (questions) => {
+        const answers = new Map();
+        for (const q of questions) {
+          if (q.question.includes('period')) {
+            answers.set(q.id, { id: q.id, status: 'answered', selectedOptionIndices: [0, 1], textValue: '' });
+          } else if (q.question.includes('åldersgrupp')) {
+            answers.set(q.id, { id: q.id, status: 'answered', selectedOptionIndices: [2], textValue: '' });
+          } else if (q.question.includes('boende')) {
+            answers.set(q.id, { id: q.id, status: 'unknown', selectedOptionIndices: [], textValue: '', reason: 'Annan ort' });
+          }
+        }
+        return { answers, model: 'mock-gemini', error: '' };
+      }
+    });
+    assert.equal(res2.submitted, false);
+    assert.equal(res2.statusLabel, 'Behöver dina svar');
+    assert.equal(res2.unansweredQuestions.length, 1);
+    assert.deepEqual(res2.unansweredQuestions[0].options, ['Ja', 'Nej']);
+  } finally {
+    server.close();
+  }
 });

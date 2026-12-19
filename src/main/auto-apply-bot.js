@@ -1,10 +1,13 @@
-// PlatsSök AI — Hardened Auto-Apply Engine v4.0 (Playwright)
+// PlatsSök AI — Hardened Auto-Apply Engine v4.1 (Playwright + Hybrid Rules/Gemini Form Solver)
 // Features:
 // - Automatic browser fallback: Playwright Chromium -> Microsoft Edge -> Google Chrome
 // - Single-flight run lock + instant user cancellation
 // - Live step streaming to the desktop UI
 // - Smart file-input label matching (CV vs Cover Letter)
-// - Safer screening-question matching (handles negative questions properly, logs unknowns)
+// - Deterministic rules + customQA matching across radios, checkbox groups, and dropdowns
+// - Hybrid Gemini AI form solver for multi-choice radios, multi-select checkbox groups, dropdowns & text fields
+// - Safe stop before Submit when required questions remain genuinely unanswerable
+// - Question-level validation error extraction & sanitized DOM diagnostics for Antigravity triage
 // - Immediate CAPTCHA / BankID detection (stops cleanly for manual completion)
 
 import fs from 'node:fs';
@@ -14,8 +17,8 @@ import { execFile } from 'node:child_process';
 import { chromium } from 'playwright';
 import { createFormattedPdfBuffer } from './pdf-generator.js';
 
-export const ENGINE_VERSION = '4.0';
-const JOB_TIMEOUT_MS = 50000;
+export const ENGINE_VERSION = '4.1';
+const JOB_TIMEOUT_MS = 60000;
 
 export function makeShortName(fullName) {
   const parts = String(fullName || 'Kandidat').trim().split(/\s+/);
@@ -38,7 +41,45 @@ export function isTrackerFrameUrl(url) {
   );
 }
 
-// Pure screening-question helpers (also directly unit-tested!)
+// Pure screening-question helpers (directly unit-tested!)
+export function matchCustomQAForOptions(questionText, options = [], customQA = []) {
+  const norm = (s) => String(s || '').toLowerCase().replace(/[?!.,*]/g, '').replace(/\s+/g, ' ').trim();
+  const q = norm(questionText);
+  if (!q) return null;
+
+  for (const qa of customQA || []) {
+    const qn = norm(qa.q);
+    if (qn.length < 5) continue;
+    if (q.includes(qn) || qn.includes(q)) {
+      const wantedParts = String(qa.a || '')
+        .split(/[,;|]/)
+        .map((p) => norm(p))
+        .filter(Boolean);
+      if (!wantedParts.length) continue;
+
+      if (!options.length) {
+        return { matched: true, indices: [], textValue: String(qa.a).trim() };
+      }
+
+      const indices = [];
+      options.forEach((opt, idx) => {
+        const on = norm(opt);
+        if (!on) return;
+        for (const w of wantedParts) {
+          if (on === w || on.includes(w) || (w.length >= 4 && w.includes(on))) {
+            if (!indices.includes(idx)) indices.push(idx);
+          }
+        }
+      });
+
+      if (indices.length > 0) {
+        return { matched: true, indices, textValue: '' };
+      }
+    }
+  }
+  return null;
+}
+
 export function matchSelectAnswer(labelText, payload) {
   const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
   const l = norm(labelText);
@@ -133,6 +174,7 @@ export function decideBooleanAnswer(questionText, payload) {
     q.includes('kväll') ||
     q.includes('helg') ||
     q.includes('skift') ||
+    q.includes('oregelbundna tider') ||
     q.includes('flexibel') ||
     q.includes('omgående') ||
     q.includes('belastningsregist') ||
@@ -150,7 +192,6 @@ export function decideBooleanAnswer(questionText, payload) {
     return { answer: 'ja', matched: true };
   }
 
-  // 5. Unknown question: return null so we DO NOT guess blindly and instead prompt user to learn it
   return { answer: null, matched: false };
 }
 
@@ -311,7 +352,7 @@ async function handleAxfoodLogin(page, payload, pushStep) {
   }
 }
 
-async function fillSelectsInFrame(frame, payload, pushStep) {
+async function fillSelectsDeterministic(frame, payload, pushStep) {
   const selects = await frame
     .evaluate(() => {
       const getLabel = (el) => {
@@ -391,49 +432,106 @@ async function fillSelectsInFrame(frame, payload, pushStep) {
   }
 }
 
-async function fillRadiosInFrame(frame, payload, pushStep, unansweredOut) {
-  const groups = await frame
-    .evaluate(() => {
-      const out = [];
+// Extracts ALL still-unanswered questions in a frame (multi-option radios, multi-select checkbox groups,
+// unfilled dropdowns, and empty required short text/number inputs) and tags them with deterministic DOM ids.
+async function extractUnansweredQuestionsInFrame(frame, frameIdx) {
+  return frame
+    .evaluate((fIdx) => {
+      const isVisible = (el) => {
+        if (!el) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 || rect.height > 0;
+      };
+
+      const cleanText = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+
+      const extractHeading = (container, optionLabels) => {
+        if (!container) return '';
+        const headingEl = container.querySelector(
+          'legend, h1, h2, h3, h4, h5, label.question-title, [class*="question" i] > label, [class*="label" i], p'
+        );
+        if (headingEl) {
+          const t = cleanText(headingEl.innerText || headingEl.textContent);
+          if (t && t.length >= 4 && !optionLabels.includes(t)) return t.slice(0, 260);
+        }
+        let raw = cleanText(container.innerText || '');
+        for (const opt of optionLabels) {
+          if (opt && opt.length >= 2) {
+            raw = raw.split(opt).join(' ');
+          }
+        }
+        raw = raw.replace(/\bmåste anges\b/gi, '').replace(/\s+/g, ' ').trim();
+        return raw.slice(0, 260);
+      };
+
+      const looksRequired = (container, inputs = []) => {
+        if (inputs.some((i) => i.required || i.getAttribute('aria-required') === 'true')) return true;
+        const txt = (container?.innerText || '').trim();
+        if (txt.includes('*') || /måste anges|obligatorisk|required/i.test(txt)) return true;
+        if (container?.getAttribute('aria-required') === 'true') return true;
+        return false;
+      };
+
+      const questions = [];
+      let qCounter = 0;
+
+      // 1. Native radio groups (handles BOTH Ja/Nej AND 3+ option groups like age brackets!)
       const radioMap = new Map();
-      let anonIdx = 0;
+      let anonRadio = 0;
       for (const r of document.querySelectorAll('input[type="radio"]')) {
+        const lbl = (r.id && document.querySelector(`label[for="${CSS.escape(r.id)}"]`)) || r.closest('label') || r.parentElement;
+        if (!isVisible(r) && !isVisible(lbl)) continue;
         const key =
           r.name ||
-          r.closest('fieldset, [role="radiogroup"], div')?.dataset?.questionId ||
-          `anon_radio_${anonIdx++}`;
+          r.closest('fieldset, [role="radiogroup"], [data-question-id], .question, .form-group')?.dataset?.questionId ||
+          `anon_r_${anonRadio++}`;
         if (!radioMap.has(key)) radioMap.set(key, []);
         radioMap.get(key).push(r);
       }
-      let idx = 0;
-      for (const [key, radios] of radioMap.entries()) {
+
+      for (const [, radios] of radioMap.entries()) {
         if (radios.some((r) => r.checked)) continue;
         const container =
-          radios[0].closest('fieldset, [role="radiogroup"], .question, .form-group, [data-controller], div[class*="question" i]') ||
+          radios[0].closest('fieldset, [role="radiogroup"], .question, .form-group, [data-controller], div[class*="question" i], div[class*="field" i]') ||
           radios[0].parentElement?.parentElement;
-        const qText = (container?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 220);
-        const options = radios.map((r, rIdx) => {
+
+        const qid = `f${fIdx}_q${qCounter++}`;
+        if (container) container.setAttribute('data-platssok-qbox', qid);
+
+        const options = [];
+        radios.forEach((r, idx) => {
           const lblEl =
             (r.id && document.querySelector(`label[for="${CSS.escape(r.id)}"]`)) ||
             r.closest('label') ||
             r.parentElement;
-          return {
-            rIdx,
-            value: r.value || '',
-            label: (lblEl?.innerText || r.getAttribute('aria-label') || '').trim()
-          };
+          const labelTxt = cleanText(lblEl?.innerText || r.getAttribute('aria-label') || r.value || '');
+          r.setAttribute('data-platssok-qid', qid);
+          r.setAttribute('data-platssok-opt', String(idx));
+          if (lblEl) {
+            lblEl.setAttribute('data-platssok-lbl-qid', qid);
+            lblEl.setAttribute('data-platssok-lbl-opt', String(idx));
+          }
+          options.push(labelTxt);
         });
-        out.push({ kind: 'radio', key, idx: idx++, qText, options });
+
+        const questionText = extractHeading(container, options);
+        if (!questionText && options.length < 2) continue;
+        questions.push({
+          id: qid,
+          type: 'radio',
+          required: looksRequired(container, radios),
+          question: questionText || options.join(' / '),
+          options
+        });
       }
 
-      const btnGroups = document.querySelectorAll('[role="radiogroup"], fieldset, .question, [data-question-type="boolean"]');
-      btnGroups.forEach((grp, gIdx) => {
-        if (grp.querySelector('input[type="radio"]:checked')) return;
-        const btns = Array.from(grp.querySelectorAll('button, [role="radio"]')).filter((b) => {
-          const t = String(b.innerText || b.getAttribute('aria-label') || '').toLowerCase().trim();
-          return t === 'ja' || t === 'nej' || t === 'yes' || t === 'no';
-        });
-        if (btns.length < 2) return;
+      // 2. Custom button radiogroups (Teamtailor/React toggle pills without native <input type="radio">)
+      for (const grp of document.querySelectorAll('[role="radiogroup"], [data-question-type="boolean"], [data-question-type="alternatives"]')) {
+        if (!isVisible(grp) || grp.querySelector('input[type="radio"]') || grp.querySelector('input[type="checkbox"]')) continue;
+        const btns = Array.from(grp.querySelectorAll('button, [role="radio"]')).filter((b) => isVisible(b));
+        if (btns.length < 2) continue;
         const alreadySelected = btns.some(
           (b) =>
             b.getAttribute('aria-checked') === 'true' ||
@@ -441,115 +539,281 @@ async function fillRadiosInFrame(frame, payload, pushStep, unansweredOut) {
             b.classList.contains('selected') ||
             b.classList.contains('active')
         );
-        if (alreadySelected) return;
-        const qText = (grp.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 220);
-        out.push({
-          kind: 'button',
-          gIdx,
-          qText,
-          options: btns.map((b, bIdx) => ({
-            bIdx,
-            value: b.dataset?.value || '',
-            label: (b.innerText || b.getAttribute('aria-label') || '').trim()
-          }))
+        if (alreadySelected) continue;
+
+        const qid = `f${fIdx}_q${qCounter++}`;
+        grp.setAttribute('data-platssok-qbox', qid);
+        const options = [];
+        btns.forEach((b, idx) => {
+          b.setAttribute('data-platssok-qid', qid);
+          b.setAttribute('data-platssok-opt', String(idx));
+          options.push(cleanText(b.innerText || b.getAttribute('aria-label') || ''));
         });
-      });
-
-      return out;
-    })
-    .catch(() => []);
-
-  const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
-  const isOptionMatch = (optText, optVal, wanted) => {
-    const t = norm(optText);
-    const v = norm(optVal);
-    if (wanted === 'ja') {
-      return (
-        t === 'ja' || t === 'yes' || t.startsWith('ja,') || t.startsWith('ja ') ||
-        v === 'true' || v === '1' || v === 'yes' || v === 'ja'
-      );
-    }
-    if (wanted === 'nej') {
-      return (
-        t === 'nej' || t === 'no' || t.startsWith('nej,') || t.startsWith('nej ') ||
-        v === 'false' || v === '0' || v === 'no' || v === 'nej'
-      );
-    }
-    return t.includes(wanted) || v.includes(wanted);
-  };
-
-  const actions = [];
-  for (const grp of groups) {
-    const decision = decideBooleanAnswer(grp.qText, payload);
-    if (!decision.matched || !decision.answer) {
-      if (grp.qText && grp.qText.length > 8 && !unansweredOut.includes(grp.qText.slice(0, 140))) {
-        unansweredOut.push(grp.qText.slice(0, 140));
+        questions.push({
+          id: qid,
+          type: 'radio',
+          required: looksRequired(grp, btns),
+          question: extractHeading(grp, options),
+          options
+        });
       }
-      continue;
-    }
-    const matchedOpt = grp.options.find((o) => isOptionMatch(o.label, o.value, decision.answer));
-    if (matchedOpt) {
-      actions.push({
-        kind: grp.kind,
-        key: grp.key,
-        gIdx: grp.gIdx,
-        optionIndex: grp.kind === 'radio' ? matchedOpt.rIdx : matchedOpt.bIdx
-      });
-    }
-  }
 
-  if (actions.length) {
-    const count = await frame
-      .evaluate((acts) => {
-        let answered = 0;
-        const radioMap = new Map();
-        let anonIdx = 0;
-        for (const r of document.querySelectorAll('input[type="radio"]')) {
-          const key =
-            r.name ||
-            r.closest('fieldset, [role="radiogroup"], div')?.dataset?.questionId ||
-            `anon_radio_${anonIdx++}`;
-          if (!radioMap.has(key)) radioMap.set(key, []);
-          radioMap.get(key).push(r);
+      // 3. Multi-select checkbox groups (e.g., "Vilken period har du möjlighet att arbeta?" -> 3 checkboxes)
+      const cbContainers = new Map();
+      for (const cb of document.querySelectorAll('input[type="checkbox"]')) {
+        const lbl = (cb.id && document.querySelector(`label[for="${CSS.escape(cb.id)}"]`)) || cb.closest('label') || cb.parentElement;
+        if (!isVisible(cb) && !isVisible(lbl)) continue;
+        const ctx = cleanText(lbl?.innerText || '').toLowerCase();
+        if (/gdpr|samtycke|integritet|villkor|godkänn|privacy|terms|consent|personuppgift|nyhetsbrev|newsletter/i.test(ctx)) {
+          continue;
         }
-        const btnGroups = document.querySelectorAll('[role="radiogroup"], fieldset, .question, [data-question-type="boolean"]');
+        const container =
+          cb.closest('fieldset, [role="group"], .question, .form-group, [data-controller], div[class*="question" i], div[class*="checkbox" i][class*="group" i]') ||
+          cb.parentElement?.parentElement?.parentElement;
+        if (!container) continue;
+        if (!cbContainers.has(container)) cbContainers.set(container, []);
+        cbContainers.get(container).push(cb);
+      }
 
-        for (const act of acts) {
-          if (act.kind === 'radio') {
-            const list = radioMap.get(act.key) || [];
-            const r = list[act.optionIndex];
-            if (r) {
-              const lblEl = (r.id && document.querySelector(`label[for="${CSS.escape(r.id)}"]`)) || r.closest('label');
-              if (lblEl && typeof lblEl.click === 'function') lblEl.click();
-              if (!r.checked) {
-                r.checked = true;
-                r.dispatchEvent(new Event('input', { bubbles: true }));
-                r.dispatchEvent(new Event('change', { bubbles: true }));
-              }
-              answered++;
-            }
-          } else if (act.kind === 'button') {
-            const grp = btnGroups[act.gIdx];
-            if (!grp) continue;
-            const btns = Array.from(grp.querySelectorAll('button, [role="radio"]')).filter((b) => {
-              const t = String(b.innerText || b.getAttribute('aria-label') || '').toLowerCase().trim();
-              return t === 'ja' || t === 'nej' || t === 'yes' || t === 'no';
-            });
-            const b = btns[act.optionIndex];
-            if (b) {
-              b.click();
-              answered++;
-            }
+      for (const [container, cbs] of cbContainers.entries()) {
+        if (cbs.length < 2) continue; // Single standalone checkbox isn't a multi-select question group
+        if (cbs.some((cb) => cb.checked)) continue;
+
+        const qid = `f${fIdx}_q${qCounter++}`;
+        container.setAttribute('data-platssok-qbox', qid);
+        const options = [];
+        cbs.forEach((cb, idx) => {
+          const lblEl =
+            (cb.id && document.querySelector(`label[for="${CSS.escape(cb.id)}"]`)) ||
+            cb.closest('label') ||
+            cb.parentElement;
+          cb.setAttribute('data-platssok-qid', qid);
+          cb.setAttribute('data-platssok-opt', String(idx));
+          if (lblEl) {
+            lblEl.setAttribute('data-platssok-lbl-qid', qid);
+            lblEl.setAttribute('data-platssok-lbl-opt', String(idx));
           }
-        }
-        return answered;
-      }, actions)
-      .catch(() => 0);
-    if (count > 0) pushStep(`Besvarade ${count} Ja/Nej- och radiofrågor`);
-  }
+          options.push(cleanText(lblEl?.innerText || cb.getAttribute('aria-label') || cb.value || ''));
+        });
+
+        const questionText = extractHeading(container, options);
+        if (!questionText) continue;
+        questions.push({
+          id: qid,
+          type: 'checkbox-group',
+          required: looksRequired(container, cbs),
+          question: questionText,
+          options
+        });
+      }
+
+      // 4. Unfilled visible <select> dropdowns
+      for (const sel of document.querySelectorAll('select')) {
+        if (!isVisible(sel)) continue;
+        const curOpt = sel.options[sel.selectedIndex];
+        const curVal = (sel.value || '').trim();
+        const curTxt = cleanText(curOpt?.textContent || '').toLowerCase();
+        const looksUnselected =
+          !curVal ||
+          /^(välj|select|choose|--|please select|inget valt)/i.test(curTxt);
+        if (!looksUnselected) continue;
+
+        const realOpts = Array.from(sel.options)
+          .map((o, idx) => ({ idx, value: o.value, text: cleanText(o.textContent) }))
+          .filter((o) => o.value && !/^(välj|select|choose|--)/i.test(o.text));
+        if (!realOpts.length) continue;
+
+        const container = sel.closest('fieldset, .question, .form-group, div[class*="field" i]') || sel.parentElement;
+        const qid = `f${fIdx}_q${qCounter++}`;
+        sel.setAttribute('data-platssok-qid', qid);
+        if (container) container.setAttribute('data-platssok-qbox', qid);
+
+        const lbl = (sel.id && document.querySelector(`label[for="${CSS.escape(sel.id)}"]`)) || null;
+        const qText = cleanText(lbl?.innerText || sel.getAttribute('aria-label') || extractHeading(container, realOpts.map((o) => o.text)));
+        if (!qText) continue;
+
+        questions.push({
+          id: qid,
+          type: 'select',
+          required: looksRequired(container, [sel]),
+          question: qText,
+          options: realOpts.map((o) => o.text)
+        });
+      }
+
+      // 5. Empty required screening text/number inputs (excluding standard profile fields)
+      const standardFieldRx = /first|last|förnamn|efternamn|email|e-post|mail|phone|telefon|city|ort|zip|postnummer|address|adress|linkedin|website|url|password|lösenord|personnummer/i;
+      for (const inp of document.querySelectorAll('input[type="text"], input[type="number"], input:not([type])')) {
+        if (!isVisible(inp) || (inp.value || '').trim()) continue;
+        const meta = `${inp.name || ''} ${inp.id || ''} ${inp.placeholder || ''} ${inp.getAttribute('aria-label') || ''}`;
+        if (standardFieldRx.test(meta)) continue;
+        const container = inp.closest('fieldset, .question, .form-group, div[class*="field" i]') || inp.parentElement;
+        const req = looksRequired(container, [inp]);
+        if (!req) continue;
+
+        const lbl = (inp.id && document.querySelector(`label[for="${CSS.escape(inp.id)}"]`)) || null;
+        const qText = cleanText(lbl?.innerText || inp.getAttribute('aria-label') || inp.placeholder || extractHeading(container, []));
+        if (!qText || standardFieldRx.test(qText)) continue;
+
+        const qid = `f${fIdx}_q${qCounter++}`;
+        inp.setAttribute('data-platssok-qid', qid);
+        if (container) container.setAttribute('data-platssok-qbox', qid);
+
+        questions.push({
+          id: qid,
+          type: inp.type === 'number' ? 'number' : 'text',
+          required: true,
+          question: qText,
+          options: []
+        });
+      }
+
+      return questions;
+    }, frameIdx)
+    .catch(() => []);
 }
 
-async function fillFormInFrame(frame, payload, files, pushStep, unansweredOut) {
+async function applyOptionAnswersInFrame(frame, actions) {
+  if (!actions.length) return 0;
+  return frame
+    .evaluate((acts) => {
+      let applied = 0;
+      for (const act of acts) {
+        if (act.type === 'radio' || act.type === 'checkbox-group') {
+          let touchedThisQuestion = false;
+          for (const optIdx of act.indices || []) {
+            const input = document.querySelector(`[data-platssok-qid="${act.id}"][data-platssok-opt="${optIdx}"]`);
+            const lbl = document.querySelector(`[data-platssok-lbl-qid="${act.id}"][data-platssok-lbl-opt="${optIdx}"]`);
+
+            if (input && (input.tagName === 'BUTTON' || input.getAttribute('role') === 'radio')) {
+              input.click();
+              touchedThisQuestion = true;
+            } else if (input) {
+              if (lbl && typeof lbl.click === 'function') {
+                lbl.click();
+              }
+              if (!input.checked) {
+                input.click();
+              }
+              if (!input.checked) {
+                input.checked = true;
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+                input.dispatchEvent(new Event('change', { bubbles: true }));
+              }
+              touchedThisQuestion = true;
+            }
+          }
+          if (touchedThisQuestion) applied++;
+        } else if (act.type === 'select') {
+          const sel = document.querySelector(`select[data-platssok-qid="${act.id}"]`);
+          const wantedIdx = (act.indices || [])[0];
+          if (sel && Number.isInteger(wantedIdx)) {
+            const realOpts = Array.from(sel.options).filter(
+              (o) => o.value && !/^(välj|select|choose|--)/i.test((o.textContent || '').trim())
+            );
+            const targetOpt = realOpts[wantedIdx];
+            if (targetOpt) {
+              sel.value = targetOpt.value;
+              sel.dispatchEvent(new Event('input', { bubbles: true }));
+              sel.dispatchEvent(new Event('change', { bubbles: true }));
+              sel.dispatchEvent(new Event('blur', { bubbles: true }));
+              applied++;
+            }
+          }
+        } else if ((act.type === 'text' || act.type === 'number') && act.textValue) {
+          const inp = document.querySelector(`[data-platssok-qid="${act.id}"]`);
+          if (inp && !inp.value) {
+            const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+            if (proto?.set) proto.set.call(inp, act.textValue);
+            else inp.value = act.textValue;
+            inp.dispatchEvent(new Event('input', { bubbles: true }));
+            inp.dispatchEvent(new Event('change', { bubbles: true }));
+            inp.dispatchEvent(new Event('blur', { bubbles: true }));
+            applied++;
+          }
+        }
+      }
+      return applied;
+    }, actions)
+    .catch(() => 0);
+}
+
+async function extractValidationErrorsAndSnapshot(page) {
+  const combinedErrors = [];
+  const snapshot = [];
+
+  for (const frame of page.frames()) {
+    if (isTrackerFrameUrl(frame.url())) continue;
+    const data = await frame
+      .evaluate(() => {
+        const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+        const errDetails = [];
+        const errEls = document.querySelectorAll(
+          '[role="alert"], .error, .field-error, .invalid-feedback, [aria-invalid="true"], [class*="error-message" i]'
+        );
+        const seenErr = new Set();
+        for (const el of errEls) {
+          const rect = el.getBoundingClientRect();
+          if (rect.width === 0 && rect.height === 0) continue;
+          const msg = clean(el.innerText || el.getAttribute('aria-errormessage') || '');
+          if (!msg || msg.length < 2 || msg.length > 180) continue;
+
+          const container = el.closest(
+            '[data-platssok-qbox], fieldset, .question, .form-group, div[class*="question" i], div[class*="field" i]'
+          );
+          let qLabel = '';
+          if (container) {
+            const h = container.querySelector('legend, label, h3, h4, p');
+            const candidate = clean(h?.innerText || '');
+            if (candidate && candidate !== msg && candidate.length >= 3) qLabel = candidate.slice(0, 120);
+          }
+          const formatted = qLabel ? `"${qLabel}" (${msg})` : msg;
+          if (!seenErr.has(formatted)) {
+            seenErr.add(formatted);
+            errDetails.push(formatted);
+          }
+        }
+
+        const boxes = [];
+        for (const box of document.querySelectorAll('[data-platssok-qbox]')) {
+          const qid = box.getAttribute('data-platssok-qbox');
+          const inputs = Array.from(box.querySelectorAll(`[data-platssok-qid="${qid}"]`));
+          const options = inputs.map((i, idx) => {
+            const lbl = document.querySelector(`[data-platssok-lbl-qid="${qid}"][data-platssok-lbl-opt="${idx}"]`);
+            return clean(lbl?.innerText || i.innerText || i.getAttribute('aria-label') || '');
+          }).filter(Boolean);
+          const answered = inputs.some((i) => {
+            if (i.tagName === 'SELECT') return Boolean((i.value || '').trim());
+            if (i.type === 'radio' || i.type === 'checkbox') return Boolean(i.checked);
+            if (i.tagName === 'BUTTON' || i.getAttribute('role') === 'radio') {
+              return i.getAttribute('aria-checked') === 'true' || i.classList.contains('selected') || i.classList.contains('active');
+            }
+            return Boolean((i.value || '').trim());
+          });
+          const errEl = box.querySelector('[role="alert"], .error, .field-error, .invalid-feedback, [class*="error" i]');
+          const h = box.querySelector('legend, h3, h4, label, p');
+          boxes.push({
+            question: clean(h?.innerText || '').slice(0, 200),
+            type: inputs[0]?.type || inputs[0]?.tagName?.toLowerCase() || 'unknown',
+            options: options.slice(0, 15),
+            answered,
+            validationError: clean(errEl?.innerText || '').slice(0, 120)
+          });
+        }
+        return { errDetails: errDetails.slice(0, 8), boxes: boxes.slice(0, 25) };
+      })
+      .catch(() => ({ errDetails: [], boxes: [] }));
+
+    for (const e of data.errDetails) {
+      if (!combinedErrors.includes(e)) combinedErrors.push(e);
+    }
+    snapshot.push(...data.boxes);
+  }
+
+  return { errors: combinedErrors, formSnapshot: snapshot };
+}
+
+async function fillStandardFieldsInFrame(frame, payload, files, pushStep) {
   if (isTrackerFrameUrl(frame.url())) return 0;
 
   let filledFields = 0;
@@ -624,13 +888,13 @@ async function fillFormInFrame(frame, payload, files, pushStep, unansweredOut) {
     }
   }
 
-  await fillSelectsInFrame(frame, payload, pushStep);
-  await frame.waitForTimeout(450).catch(() => {});
-  await fillSelectsInFrame(frame, payload, pushStep);
-  await fillRadiosInFrame(frame, payload, pushStep, unansweredOut);
+  await fillSelectsDeterministic(frame, payload, pushStep);
+  await frame.waitForTimeout(350).catch(() => {});
+  await fillSelectsDeterministic(frame, payload, pushStep);
 
+  // Check required / GDPR / consent checkboxes
   const checkboxes = frame.locator('input[type="checkbox"]');
-  const cbCount = Math.min(20, await checkboxes.count().catch(() => 0));
+  const cbCount = Math.min(25, await checkboxes.count().catch(() => 0));
   for (let i = 0; i < cbCount; i++) {
     const cb = checkboxes.nth(i);
     if (await cb.isChecked({ timeout: 1000 }).catch(() => false)) continue;
@@ -646,6 +910,129 @@ async function fillFormInFrame(frame, payload, files, pushStep, unansweredOut) {
   }
 
   return filledFields;
+}
+
+async function solveAllScreeningQuestionsHybrid(page, payload, pushStep, unansweredOut) {
+  const frames = page.frames().filter((f) => !isTrackerFrameUrl(f.url()));
+  const pendingForAI = [];
+  const frameByQid = new Map();
+  let ruleAnsweredTotal = 0;
+
+  const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  const isBooleanMatch = (optText, wanted) => {
+    const t = norm(optText);
+    if (wanted === 'ja') return t === 'ja' || t === 'yes' || t.startsWith('ja,') || t.startsWith('ja ');
+    if (wanted === 'nej') return t === 'nej' || t === 'no' || t.startsWith('nej,') || t.startsWith('nej ');
+    return false;
+  };
+
+  // Pass 1: Extract unanswered questions across all frames and solve deterministic matches (customQA + boolean rules)
+  for (let fIdx = 0; fIdx < frames.length; fIdx++) {
+    const frame = frames[fIdx];
+    const extracted = await extractUnansweredQuestionsInFrame(frame, fIdx);
+    const deterministicActions = [];
+
+    for (const q of extracted) {
+      frameByQid.set(q.id, frame);
+
+      // Priority A: Exact customQA match against options or text
+      const qaMatch = matchCustomQAForOptions(q.question, q.options, payload.customQA || []);
+      if (qaMatch?.matched) {
+        deterministicActions.push({
+          id: q.id,
+          type: q.type,
+          indices: q.type === 'radio' || q.type === 'select' ? qaMatch.indices.slice(0, 1) : qaMatch.indices,
+          textValue: qaMatch.textValue
+        });
+        continue;
+      }
+
+      // Priority B: Deterministic boolean rules ONLY if options are actually a 2-option Ja/Nej question
+      if (q.type === 'radio' && q.options.length === 2) {
+        const hasYesNo =
+          q.options.some((o) => isBooleanMatch(o, 'ja')) &&
+          q.options.some((o) => isBooleanMatch(o, 'nej'));
+        if (hasYesNo) {
+          const decision = decideBooleanAnswer(q.question, payload);
+          if (decision.matched && decision.answer) {
+            const idx = q.options.findIndex((o) => isBooleanMatch(o, decision.answer));
+            if (idx >= 0) {
+              deterministicActions.push({ id: q.id, type: 'radio', indices: [idx] });
+              continue;
+            }
+          }
+        }
+      }
+
+      // Otherwise queue for Hybrid Gemini Form Solver!
+      pendingForAI.push(q);
+    }
+
+    if (deterministicActions.length) {
+      ruleAnsweredTotal += await applyOptionAnswersInFrame(frame, deterministicActions);
+    }
+  }
+
+  if (ruleAnsweredTotal > 0) {
+    pushStep(`Besvarade ${ruleAnsweredTotal} kontrollfrågor via regler & AI-minne`);
+  }
+
+  // Pass 2: Send ALL remaining complex/multi-choice/checkbox/text questions to Gemini AI in ONE batch call!
+  if (pendingForAI.length > 0 && typeof payload.solveQuestionsWithAI === 'function') {
+    pushStep(`Analyserar ${pendingForAI.length} formulärfrågor med Gemini AI...`);
+    const aiRes = await payload.solveQuestionsWithAI(pendingForAI).catch((err) => ({
+      answers: new Map(),
+      model: null,
+      error: err.message
+    }));
+
+    const actionsByFrame = new Map();
+    let aiAnsweredCount = 0;
+
+    for (const q of pendingForAI) {
+      const ans = aiRes.answers?.get(q.id);
+      if (ans && ans.status === 'answered') {
+        const frame = frameByQid.get(q.id);
+        if (!actionsByFrame.has(frame)) actionsByFrame.set(frame, []);
+        actionsByFrame.get(frame).push({
+          id: q.id,
+          type: q.type,
+          indices: ans.selectedOptionIndices || [],
+          textValue: ans.textValue || ''
+        });
+      } else {
+        unansweredOut.push({
+          id: q.id,
+          question: q.question,
+          type: q.type,
+          required: q.required,
+          options: q.options || [],
+          reason: ans?.reason || aiRes.error || 'Kunde inte besvaras säkert från din profil.'
+        });
+      }
+    }
+
+    for (const [frame, acts] of actionsByFrame.entries()) {
+      aiAnsweredCount += await applyOptionAnswersInFrame(frame, acts);
+    }
+
+    if (aiAnsweredCount > 0) {
+      pushStep(`Gemini AI (${aiRes.model || 'Gemini'}) besvarade ${aiAnsweredCount} formulärfrågor (flerval/kryssrutor/text)`);
+    }
+  } else if (pendingForAI.length > 0) {
+    for (const q of pendingForAI) {
+      unansweredOut.push({
+        id: q.id,
+        question: q.question,
+        type: q.type,
+        required: q.required,
+        options: q.options || [],
+        reason: 'AI-formulärlösaren var inte tillgänglig.'
+      });
+    }
+  }
+
+  return { frameByQid };
 }
 
 export class AutoApplyEngine {
@@ -677,10 +1064,12 @@ export class AutoApplyEngine {
       return {
         submitted: false,
         confirmed: false,
+        cancelled: false,
         statusLabel: 'Upptagen',
         error: 'En annan auto-ansökan körs redan. Vänta tills den är klar eller stoppa den först.',
         steps: [],
         unansweredQuestions: [],
+        formSnapshot: [],
         screenshotBase64: ''
       };
     }
@@ -689,10 +1078,12 @@ export class AutoApplyEngine {
       return {
         submitted: false,
         confirmed: false,
+        cancelled: false,
         statusLabel: 'Saknar ansökningslänk',
         error: 'Jobbannonsen saknar en giltig webbadress för ansökan.',
         steps: [],
         unansweredQuestions: [],
+        formSnapshot: [],
         screenshotBase64: ''
       };
     }
@@ -753,10 +1144,12 @@ export class AutoApplyEngine {
             submitted: false,
             confirmed: false,
             requiresManual: true,
+            cancelled: false,
             statusLabel: 'Kräver manuell åtgärd',
             error: manualGateEarly,
             steps,
             unansweredQuestions,
+            formSnapshot: [],
             screenshotBase64: shotBuf ? shotBuf.toString('base64') : ''
           };
         }
@@ -807,10 +1200,12 @@ export class AutoApplyEngine {
             submitted: false,
             confirmed: false,
             requiresManual: true,
+            cancelled: false,
             statusLabel: 'Kräver manuell åtgärd',
             error: manualGateMid,
             steps,
             unansweredQuestions,
+            formSnapshot: [],
             screenshotBase64: shotBuf ? shotBuf.toString('base64') : ''
           };
         }
@@ -820,19 +1215,51 @@ export class AutoApplyEngine {
         let totalFilled = 0;
         for (const frame of page.frames()) {
           if (holder.cancelled) throw new Error('Avbruten av användaren.');
-          totalFilled += await fillFormInFrame(frame, payload, files, pushStep, unansweredOutFallback(unansweredQuestions));
+          totalFilled += await fillStandardFieldsInFrame(frame, payload, files, pushStep);
         }
         if (totalFilled > 0) {
-          pushStep(`Fyllde i ${totalFilled} formulärfält & bilagor`);
+          pushStep(`Fyllde i ${totalFilled} standardfält & bilagor`);
+        }
+
+        // Hybrid Rules + Gemini AI pass across all complex radios, multi-select checkbox groups, dropdowns & text fields
+        const { frameByQid } = await solveAllScreeningQuestionsHybrid(page, payload, pushStep, unansweredQuestions);
+
+        const unknownRequired = unansweredQuestions.filter((q) => q.required);
+        if (unknownRequired.length > 0 && payload.autoSubmit) {
+          pushStep(`Stannade säkert före inskick — ${unknownRequired.length} obligatoriska frågor kräver ditt svar`);
+          // Scroll first unanswered required question into view for a clear screenshot
+          const firstQ = unknownRequired[0];
+          const qFrame = frameByQid.get(firstQ.id);
+          if (qFrame) {
+            await qFrame
+              .locator(`[data-platssok-qbox="${firstQ.id}"]`)
+              .first()
+              .scrollIntoViewIfNeeded({ timeout: 2000 })
+              .catch(() => {});
+          }
+          const { formSnapshot } = await extractValidationErrorsAndSnapshot(page);
+          const shotBuf = await page.screenshot({ type: 'jpeg', quality: 60, timeout: 5000 }).catch(() => null);
+          const qList = unknownRequired
+            .slice(0, 3)
+            .map((q) => `"${q.question}"`)
+            .join(', ');
+
+          return {
+            submitted: false,
+            confirmed: false,
+            cancelled: false,
+            statusLabel: 'Behöver dina svar',
+            error: `Kunde inte svara säkert på ${unknownRequired.length} obligatoriska frågor: ${qList}. Spara svar i Sökta jobb så minns boten dem nästa gång.`,
+            steps,
+            unansweredQuestions,
+            formSnapshot,
+            screenshotBase64: shotBuf ? shotBuf.toString('base64') : ''
+          };
         }
 
         let submitted = false;
         let confirmed = false;
         let error = '';
-
-        if (unansweredQuestions.length > 0 && payload.autoSubmit) {
-          pushStep(`Hittade ${unansweredQuestions.length} okända kontrollfrågor som sparades för inlärning`);
-        }
 
         if (payload.autoSubmit) {
           for (const frame of page.frames()) {
@@ -865,6 +1292,7 @@ export class AutoApplyEngine {
         }
 
         const pageText = await page.evaluate(() => document.body?.innerText || '').catch(() => '');
+        let formSnapshot = [];
         if (
           /tack för din ansökan|ansökan är skickad|ansökan har skickats|ansökan mottagen|din ansökan har registrerats|vi har tagit emot din ansökan|thank you for applying|application submitted|application received/i.test(
             pageText
@@ -873,21 +1301,12 @@ export class AutoApplyEngine {
           confirmed = true;
           submitted = true;
           pushStep('Kvittens bekräftad på sidan');
-        } else if (submitted) {
-          const errMsgs = await page
-            .evaluate(() => {
-              const els = document.querySelectorAll(
-                '[role="alert"], .error, .field-error, .invalid-feedback, [aria-invalid="true"]'
-              );
-              return Array.from(els)
-                .map((e) => (e.innerText || '').trim())
-                .filter((t) => t.length > 2 && t.length < 180)
-                .slice(0, 4);
-            })
-            .catch(() => []);
-          if (errMsgs.length) {
+        } else {
+          const diag = await extractValidationErrorsAndSnapshot(page);
+          formSnapshot = diag.formSnapshot;
+          if (submitted && diag.errors.length) {
             submitted = false;
-            error = 'Valideringsfel på sidan: ' + errMsgs.join(' | ');
+            error = 'Valideringsfel på sidan: ' + diag.errors.join(' | ');
           }
         }
 
@@ -899,6 +1318,7 @@ export class AutoApplyEngine {
         return {
           submitted,
           confirmed,
+          cancelled: false,
           statusLabel: confirmed
             ? 'Bekräftad & skickad'
             : submitted
@@ -909,6 +1329,7 @@ export class AutoApplyEngine {
           error,
           steps,
           unansweredQuestions,
+          formSnapshot,
           screenshotBase64: shotBuf ? shotBuf.toString('base64') : ''
         };
       })();
@@ -918,10 +1339,12 @@ export class AutoApplyEngine {
       return {
         submitted: false,
         confirmed: false,
+        cancelled: holder.cancelled,
         statusLabel: holder.cancelled ? 'Stoppad' : 'Timeout / Fel',
         error: err.message,
         steps: steps.length ? steps : ['Avbröts automatiskt för att inte fastna.'],
         unansweredQuestions,
+        formSnapshot: [],
         screenshotBase64: ''
       };
     } finally {
@@ -932,8 +1355,4 @@ export class AutoApplyEngine {
       this.running = false;
     }
   }
-}
-
-function unansweredOutFallback(arr) {
-  return Array.isArray(arr) ? arr : [];
 }

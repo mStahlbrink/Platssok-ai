@@ -314,3 +314,120 @@ export async function scanMissingQuestionsWithAI(ads, profile) {
   }
   return { questions: parsed, model };
 }
+
+export function normalizeAiFormAnswers(rawAnswers, questions = []) {
+  const byId = new Map();
+  const qMap = new Map((questions || []).map((q) => [q.id, q]));
+
+  for (const item of Array.isArray(rawAnswers) ? rawAnswers : []) {
+    if (!item || !item.id || !qMap.has(item.id)) continue;
+    const q = qMap.get(item.id);
+    const maxOpt = Array.isArray(q.options) ? q.options.length : 0;
+    const status = String(item.status || '').toLowerCase() === 'answered' ? 'answered' : 'unknown';
+
+    let selectedOptionIndices = [];
+    if (Array.isArray(item.selectedOptionIndices)) {
+      selectedOptionIndices = [
+        ...new Set(
+          item.selectedOptionIndices
+            .map((n) => Number(n))
+            .filter((n) => Number.isInteger(n) && n >= 0 && n < maxOpt)
+        )
+      ];
+    } else if (Number.isInteger(Number(item.selectedOptionIndex))) {
+      const idx = Number(item.selectedOptionIndex);
+      if (idx >= 0 && idx < maxOpt) selectedOptionIndices = [idx];
+    }
+
+    const textValue = typeof item.textValue === 'string' ? item.textValue.trim() : '';
+
+    // Enforce single-selection on radio/select, allow multi on checkbox-group
+    if ((q.type === 'radio' || q.type === 'select') && selectedOptionIndices.length > 1) {
+      selectedOptionIndices = [selectedOptionIndices[0]];
+    }
+
+    const hasValidAnswer =
+      status === 'answered' &&
+      ((maxOpt > 0 && selectedOptionIndices.length > 0) || (maxOpt === 0 && textValue.length > 0));
+
+    byId.set(item.id, {
+      id: item.id,
+      status: hasValidAnswer ? 'answered' : 'unknown',
+      selectedOptionIndices: hasValidAnswer ? selectedOptionIndices : [],
+      textValue: hasValidAnswer ? textValue : '',
+      reason: String(item.reason || '').slice(0, 200)
+    });
+  }
+
+  return byId;
+}
+
+export async function solveFormQuestionsWithAI(questions, jobContext = {}, profile = {}) {
+  if (!Array.isArray(questions) || !questions.length) {
+    return { answers: new Map(), model: null, error: '' };
+  }
+  const key = cleanApiKey(profile.apiKey);
+  if (!key) {
+    return { answers: new Map(), model: null, error: 'Ingen Gemini API-nyckel konfigurerad.' };
+  }
+
+  const compactQuestions = questions.slice(0, 25).map((q) => ({
+    id: q.id,
+    type: q.type,
+    required: !!q.required,
+    question: String(q.question || '').slice(0, 280),
+    options: Array.isArray(q.options) ? q.options.slice(0, 20) : []
+  }));
+
+  const qaLines = (profile.customQA || []).map((x) => `- ${x.q}: ${x.a}`).join('\n');
+  const prompt = [
+    'Du hjälper en jobbansökningsbot att besvara kontrollfrågor i ett svenskt/engelskt ansökningsformulär SANNINGSENLIGT utifrån kandidatens profil.',
+    '',
+    'JOBB:',
+    `Titel: ${jobContext.jobTitle || ''}`,
+    `Arbetsgivare: ${jobContext.employer || ''}`,
+    `Arbetsort: ${jobContext.jobCity || ''}`,
+    '',
+    'KANDIDATENS PROFIL & FAKTA:',
+    `Ålder: ${profile.age || 'okänd'}`,
+    `Bostadsort: ${profile.city || 'okänd'}`,
+    `Körkort: ${profile.license || 'Inget körkort'}`,
+    `Truckkort: ${profile.forklift || 'Inget truckkort'}`,
+    `Arbetstillstånd i Sverige: ${profile.workPermit || 'Ja'}`,
+    `Startdatum / Tillgänglighet: ${profile.startDate || 'Omgående'}`,
+    `Löneanspråk: ${profile.salary || 'Enligt kollektivavtal'}`,
+    `Sälj/service-erfarenhet: ${profile.salesServiceExp || ''}`,
+    `Dagligvaruhandel-erfarenhet: ${profile.groceryExp || ''}`,
+    `Skift: Tidig morgon=${profile.shiftEarlyMorning || 'Ja'}, Dag=${profile.shiftDaytime || 'Ja'}, Kväll=${profile.shiftEvening || 'Ja'}, Helg=${profile.shiftWeekend || 'Ja'}`,
+    `Tidigare arbetat hos Axfood: ${profile.axfoodWorkedBefore || 'Nej'}, Idag: ${profile.axfoodWorkingNow || 'Nej'}`,
+    `Extra anteckningar: ${profile.notes || 'Inga'}`,
+    qaLines ? `Sparade Q&A (högsta prioritet):\n${qaLines}` : '',
+    `CV-sammanfattning:\n${String(profile.cvSummary || '').slice(0, 1200)}`,
+    '',
+    'REGLER (MYCKET VIKTIGA):',
+    '1. Svara ENDAST med status "answered" om svaret tydligt framgår eller logiskt kan härledas från profilen ovan:',
+    '   - Åldersgrupper: jämför kandidatens ålder (t.ex. 23 år -> "20 år eller äldre", INTE "Under 18 år").',
+    '   - Arbetsperioder / tillgänglighet (checkbox-group): om kandidaten kan börja "Omgående" och är flexibel, välj alla rimliga sommar-/arbetsperioder (t.ex. alla period-alternativ i checkbox-group, eller bredaste perioden i radio).',
+    '   - Språk: svara sanningsenligt enligt CV (svenska/engelska).',
+    '   - Boende på arbetsorten: om kandidatens bostadsort matchar arbetsorten (eller samma kommun), svara Ja. Om arbetsorten är en ANNAN stad/ort långt bort och boende där INTE nämns i profil/Q&A, sätt status "unknown" — hitta INTE på att kandidaten har boende där.',
+    '   - Hitta ALDRIG på körkort, truckkort, yrkesbevis, högskoleexamen eller specialerfarenhet som saknas i profilen.',
+    '2. För "radio" och "select": returnera EXAKT ett index i selectedOptionIndices (0-baserat mot options-listan).',
+    '3. För "checkbox-group": returnera ett eller flera index i selectedOptionIndices.',
+    '4. För "text", "number" eller "textarea" (options är tom): fyll i kort, tydligt svar i textValue.',
+    '5. Om frågan inte kan besvaras säkert och sanningsenligt: sätt status "unknown" och förklara kort i reason.',
+    '',
+    `FRÅGOR (JSON):\n${JSON.stringify(compactQuestions)}`,
+    '',
+    'Returnera ENDAST en JSON-array på formatet:',
+    '[{"id":"q_0","status":"answered","selectedOptionIndices":[0],"textValue":"","reason":"kort motivering"}]'
+  ].join('\n');
+
+  try {
+    const { text, model } = await callGemini(prompt, { apiKey: key, expectJson: true });
+    const parsed = parseGeminiJson(text);
+    const answers = normalizeAiFormAnswers(parsed, compactQuestions);
+    return { answers, model, error: '' };
+  } catch (err) {
+    return { answers: new Map(), model: null, error: err.message };
+  }
+}

@@ -700,6 +700,26 @@
                       <input type="checkbox" id="admin-show-browser-toggle">
                       <span>Visa webbläsarfönstret som standard (avstängd = tyst i bakgrunden)</span>
                     </label>
+                    <label class="checkbox-label">
+                      <input type="checkbox" id="admin-auto-report-toggle" checked>
+                      <span>Skicka felrapporter (utan personuppgifter) automatiskt till Antigravity-inkorgen vid formulärfel</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="card stack">
+                  <div class="card-header" style="margin-bottom: 0;">
+                    <div>
+                      <h3 class="card-title">Antigravity Felrapportering (Auto-Fix Inkorg)</h3>
+                      <p id="issue-inbox-status" class="card-subtitle">Sparar sanerade felrapporter + skärmdumpar vid formulärfel så Antigravity kan åtgärda dem.</p>
+                    </div>
+                    <span id="issue-inbox-badge" class="badge badge-neutral">0 väntande</span>
+                  </div>
+                  <div class="row">
+                    <button type="button" id="open-issue-inbox-btn" class="btn btn-secondary btn-sm">
+                      <span data-icon="folder"></span>
+                      Öppna felrapport-mapp
+                    </button>
                   </div>
                 </div>
 
@@ -796,6 +816,10 @@
           <button type="button" id="ai-open-url-btn" class="btn btn-secondary btn-sm">
             <span data-icon="external"></span>
             Öppna annons
+          </button>
+          <button type="button" id="ai-report-issue-btn" class="btn btn-danger-soft btn-sm hidden">
+            <span data-icon="bug"></span>
+            Rapportera till Antigravity
           </button>
         </div>
         <div class="row">

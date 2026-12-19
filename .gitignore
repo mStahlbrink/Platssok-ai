@@ -2,6 +2,7 @@ node_modules/
 release/
 dist/
 legacy/
+issue-reports/
 local-profile-seed.json
 .auto-apply-session.json
 .env

@@ -154,6 +154,7 @@ function switchView(view) {
   if (view === 'settings') {
     loadSettingsForm();
     refreshEngineStatus();
+    refreshIssueInboxStatus();
   }
 }
 
@@ -246,6 +247,38 @@ function renderUpdaterState(u) {
   } else {
     titleBtn?.classList.add('hidden');
     sideCard?.classList.add('hidden');
+  }
+}
+
+async function refreshIssueInboxStatus() {
+  try {
+    const info = await api.getIssueInboxStatus();
+    if ($('issue-inbox-badge')) {
+      $('issue-inbox-badge').textContent = `${info.pendingCount} väntande`;
+      $('issue-inbox-badge').className = `badge ${info.pendingCount > 0 ? 'badge-warn' : 'badge-neutral'}`;
+    }
+    if ($('issue-inbox-status')) {
+      $('issue-inbox-status').textContent = `Inkorg: ${info.pendingDir} (API-nycklar, lösenord, e-post och personnummer rensas bort automatiskt).`;
+    }
+  } catch {}
+}
+
+async function handleReportIssueToAntigravity(jobId) {
+  try {
+    const res = await api.reportIssueToAntigravity(jobId);
+    if (!res.ok) {
+      showToast(res.error || 'Kunde inte skapa felrapport.', 'error');
+      return;
+    }
+    state.appliedJobs = res.appliedJobs || state.appliedJobs;
+    if (res.clipboardPrompt) {
+      await copyToClipboard(res.clipboardPrompt);
+    }
+    refreshIssueInboxStatus();
+    if (state.activeView === 'applied') renderAppliedJobs();
+    showToast('Felrapport sparad i Antigravity-inkorgen & kopierad till urklipp!', 'success');
+  } catch (err) {
+    showToast(`Fel vid rapportering: ${err.message}`, 'error');
   }
 }
 
@@ -968,15 +1001,33 @@ function renderAppliedJobs() {
         ${
           unanswered.length
             ? `<div class="sub-panel warn stack" style="gap: 8px;">
-                <div style="font-size: 11.5px; font-weight: 700;">Frågor boten stötte på — spara svar i AI-minnet:</div>
+                <div style="font-size: 11.5px; font-weight: 700;">Frågor boten behövde hjälp med — klicka på ett alternativ eller skriv ditt svar till AI-minnet:</div>
                 ${unanswered
-                  .slice(0, 3)
-                  .map(
-                    (q, qi) => `<div class="row" style="gap: 6px;">
-                      <input type="text" id="learn-${escapeHtml(item.jobId)}-${qi}" class="input" style="flex: 1; padding: 6px 10px; font-size: 12px;" placeholder="${escapeHtml(q)}">
-                      <button type="button" data-save-learn="${escapeHtml(item.jobId)}-${qi}" data-learn-q="${escapeHtml(q)}" class="btn btn-primary btn-xs">Spara svar</button>
-                    </div>`
-                  )
+                  .slice(0, 5)
+                  .map((rawQ, qi) => {
+                    const qObj = typeof rawQ === 'string' ? { question: rawQ, options: [], reason: '' } : rawQ;
+                    const qText = qObj.question || '';
+                    const opts = Array.isArray(qObj.options) ? qObj.options : [];
+                    return `<div class="stack" style="gap: 5px;">
+                      <div style="font-size: 11.5px; font-weight: 600;">${escapeHtml(qText)}</div>
+                      ${
+                        opts.length
+                          ? `<div class="row" style="gap: 5px;">
+                              ${opts
+                                .slice(0, 6)
+                                .map(
+                                  (opt) => `<button type="button" data-quick-learn-q="${escapeHtml(qText)}" data-quick-learn-a="${escapeHtml(opt)}" class="btn btn-secondary btn-xs">${escapeHtml(opt)}</button>`
+                                )
+                                .join('')}
+                            </div>`
+                          : ''
+                      }
+                      <div class="row" style="gap: 6px;">
+                        <input type="text" id="learn-${escapeHtml(item.jobId)}-${qi}" class="input" style="flex: 1; padding: 6px 10px; font-size: 12px;" placeholder="Eget svar på frågan ovan...">
+                        <button type="button" data-save-learn="${escapeHtml(item.jobId)}-${qi}" data-learn-q="${escapeHtml(qText)}" class="btn btn-primary btn-xs">Spara svar</button>
+                      </div>
+                    </div>`;
+                  })
                   .join('')}
               </div>`
             : ''
@@ -992,6 +1043,14 @@ function renderAppliedJobs() {
           <button type="button" data-retry-vis="${escapeHtml(item.jobId)}" class="btn btn-secondary btn-xs">
             ${icon('eye', 13)} Kör synligt
           </button>
+          ${
+            !ok
+              ? `<button type="button" data-report-issue="${escapeHtml(item.jobId)}" class="btn btn-danger-soft btn-xs">
+                  ${icon('bug', 13)} Rapportera till Antigravity
+                </button>`
+              : ''
+          }
+          ${item.issueReportPath && !ok ? `<span class="badge badge-neutral" style="font-size:10px;">I Antigravity-inkorg</span>` : ''}
           ${item.url ? `<button type="button" data-open-ext="${escapeHtml(item.url)}" class="btn btn-ghost btn-xs">${icon('external', 13)} Öppna</button>` : ''}
           <button type="button" data-del-applied="${escapeHtml(item.jobId)}" class="btn btn-danger-soft btn-xs" style="margin-left: auto;">
             ${icon('trash', 13)}
@@ -1020,6 +1079,15 @@ function renderAppliedJobs() {
       await addCustomQA(b.dataset.learnQ, ans);
       showToast('Sparat till AI-minne!', 'success');
     });
+  });
+  listEl.querySelectorAll('[data-quick-learn-q]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await addCustomQA(b.dataset.quickLearnQ, b.dataset.quickLearnA);
+      showToast(`Sparade "${b.dataset.quickLearnA}" till AI-minne!`, 'success');
+    });
+  });
+  listEl.querySelectorAll('[data-report-issue]').forEach((b) => {
+    b.addEventListener('click', () => handleReportIssueToAntigravity(b.dataset.reportIssue));
   });
 }
 
@@ -1151,6 +1219,7 @@ function loadSettingsForm() {
 
   setChk('admin-auto-submit-toggle', s.autoSubmit !== false);
   setChk('admin-show-browser-toggle', !!s.showBrowser);
+  setChk('admin-auto-report-toggle', s.autoReportIssues !== false);
 
   const ac = s.autoConfig || {};
   setVal('auto-q', ac.q || '');
@@ -1215,7 +1284,8 @@ async function saveProfileAndSettings(silent = false) {
 
   state.settings = await api.saveSettings({
     autoSubmit: $('admin-auto-submit-toggle')?.checked ?? true,
-    showBrowser: $('admin-show-browser-toggle')?.checked ?? false
+    showBrowser: $('admin-show-browser-toggle')?.checked ?? false,
+    autoReportIssues: $('admin-auto-report-toggle')?.checked ?? true
   });
 
   updateCvStatusUI();
@@ -1336,6 +1406,7 @@ async function openAiModal(job, isTest = false) {
   $('ai-modal')?.classList.remove('hidden');
   $('ai-test-picker-wrap')?.classList.toggle('hidden', !isTest);
   $('ai-modal-steps')?.classList.add('hidden');
+  $('ai-report-issue-btn')?.classList.add('hidden');
   if ($('ai-modal-steps')) $('ai-modal-steps').innerHTML = '';
   setModalStatus('');
 
@@ -1402,9 +1473,13 @@ async function executeModalAutoApply(showBrowser) {
     if (state.activeView === 'applied') renderAppliedJobs();
 
     setModalStatus(
-      res.ok ? `${res.statusLabel} — sparad i Sökta jobb.` : `${res.statusLabel}: ${res.errorReason}`,
+      res.ok
+        ? `${res.statusLabel} — sparad i Sökta jobb.`
+        : `${res.statusLabel}: ${res.errorReason}${res.issueReport ? ' (Felrapport sparad till Antigravity-inkorgen)' : ''}`,
       res.ok ? 'success' : res.requiresManual ? 'warn' : 'error'
     );
+    $('ai-report-issue-btn')?.classList.toggle('hidden', !!res.ok);
+    refreshIssueInboxStatus();
   } finally {
     setModalBotBusy(false);
   }
@@ -1646,6 +1721,11 @@ function bindEvents() {
 
   $('admin-auto-submit-toggle')?.addEventListener('change', () => saveProfileAndSettings(true));
   $('admin-show-browser-toggle')?.addEventListener('change', () => saveProfileAndSettings(true));
+  $('admin-auto-report-toggle')?.addEventListener('change', () => saveProfileAndSettings(true));
+  $('open-issue-inbox-btn')?.addEventListener('click', () => api.openIssueInboxFolder());
+  $('ai-report-issue-btn')?.addEventListener('click', () => {
+    if (state.modalJob?.id) handleReportIssueToAntigravity(state.modalJob.id);
+  });
 
   $('export-backup-btn')?.addEventListener('click', async () => {
     const res = await api.exportBackup();
@@ -1750,6 +1830,7 @@ async function init() {
 
   // Live background checks
   refreshEngineStatus();
+  refreshIssueInboxStatus();
   verifyGeminiStatus(false);
   api.getUpdaterState().then(renderUpdaterState).catch(() => {});
   api

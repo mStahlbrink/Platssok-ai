@@ -44,6 +44,11 @@ contextBridge.exposeInMainWorld('platssokAPI', {
   checkForUpdates: () => ipcRenderer.invoke('updater:check'),
   installUpdate: () => ipcRenderer.invoke('updater:install'),
 
+  // Diagnostic Issue Forwarding (Antigravity Inbox)
+  getIssueInboxStatus: () => ipcRenderer.invoke('issues:status'),
+  reportIssueToAntigravity: (jobId) => ipcRenderer.invoke('issues:report-job', jobId),
+  openIssueInboxFolder: () => ipcRenderer.invoke('issues:open-folder'),
+
   // Real-time Main -> Renderer Events
   onAutoApplyStep: (cb) => {
     const listener = (_event, data) => cb(data);

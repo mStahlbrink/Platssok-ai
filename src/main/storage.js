@@ -86,6 +86,8 @@ export const DEFAULT_SETTINGS = {
   autoApplyEnabled: true,
   autoSubmit: true,
   showBrowser: false,
+  autoReportIssues: true,
+  issueInboxDir: '',
   autoConfig: {
     q: '',
     region: DEFAULT_REGION_ID,
