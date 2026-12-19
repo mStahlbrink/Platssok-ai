@@ -1,0 +1,799 @@
+<!DOCTYPE html>
+<html lang="sv" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self';">
+  <title>PlatsSök AI</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="app-root">
+    <!-- Native Integrated Windows Titlebar -->
+    <header class="titlebar">
+      <div class="titlebar-left">
+        <div class="titlebar-logo">PS</div>
+        <span class="titlebar-title">PlatsSök AI</span>
+        <span class="titlebar-sep">/</span>
+        <span id="titlebar-crumb" class="titlebar-crumb">Sök jobb</span>
+      </div>
+      <div class="titlebar-actions">
+        <span class="kbd-hint" title="Fokusera jobbsök">Ctrl+K</span>
+        <button type="button" id="open-test-modal-btn" class="btn btn-accent-soft btn-xs">
+          <span data-icon="flask"></span>
+          Testa ansökan
+        </button>
+      </div>
+    </header>
+
+    <div class="workspace-shell">
+      <!-- Antigravity-style Left Sidebar -->
+      <aside class="sidebar">
+        <div>
+          <div class="sidebar-section-label">Arbetsyta</div>
+          <nav class="sidebar-nav">
+            <button type="button" class="nav-item active" data-view="search">
+              <span data-icon="search"></span>
+              <span>Sök jobb</span>
+            </button>
+            <button type="button" class="nav-item" data-view="agent">
+              <span data-icon="sparkles"></span>
+              <span>AI Matchning</span>
+            </button>
+            <button type="button" class="nav-item" data-view="batch">
+              <span data-icon="zap"></span>
+              <span>Auto-Ansökan</span>
+            </button>
+            <button type="button" class="nav-item" data-view="applied">
+              <span data-icon="clipboard"></span>
+              <span>Sökta jobb</span>
+              <span id="nav-applied-count" class="nav-badge">0</span>
+            </button>
+          </nav>
+        </div>
+
+        <div>
+          <div class="sidebar-section-label">Konfiguration</div>
+          <nav class="sidebar-nav">
+            <button type="button" class="nav-item" data-view="settings">
+              <span data-icon="settings"></span>
+              <span>Profil &amp; Inställningar</span>
+            </button>
+          </nav>
+        </div>
+
+        <div class="sidebar-spacer"></div>
+
+        <!-- Live Engine & AI Status Card -->
+        <div class="status-panel">
+          <div class="status-row" title="Inbyggd Playwright Auto-Apply Motor">
+            <span id="status-engine-dot" class="status-dot"></span>
+            <span id="status-engine-label" class="status-row-label">Auto-Apply: Kontrollerar...</span>
+          </div>
+          <div class="status-row" title="Gemini AI-anslutning">
+            <span id="status-gemini-dot" class="status-dot"></span>
+            <span id="status-gemini-label" class="status-row-label">Gemini AI: Kontrollerar...</span>
+          </div>
+        </div>
+
+        <div class="sidebar-footer">
+          <span id="app-version-pill" class="version-pill">v4.0 Desktop</span>
+          <button type="button" id="theme-toggle-btn" class="icon-btn" title="Växla ljust / mörkt tema">
+            <span id="theme-toggle-icon" data-icon="sun"></span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Main Workspace -->
+      <main class="main-content">
+
+        <!-- ==================== VIEW 1: SÖK JOBB ==================== -->
+        <section id="view-search" class="view-panel active">
+          <div class="search-header">
+            <div class="search-bar-grid">
+              <div class="search-input-wrap">
+                <span data-icon="search"></span>
+                <input type="text" id="search-q" class="input" placeholder="Sök yrke, företag eller nyckelord (t.ex. butik, lager, service)...">
+              </div>
+
+              <div class="dropdown-wrap">
+                <button type="button" id="region-dropdown-btn" class="dropdown-trigger">
+                  <span id="region-dropdown-label">Östergötlands län</span>
+                  <span data-icon="chevronDown"></span>
+                </button>
+                <div id="region-dropdown-menu" class="dropdown-menu hidden"></div>
+              </div>
+
+              <div class="dropdown-wrap">
+                <button type="button" id="cat-dropdown-btn" class="dropdown-trigger">
+                  <span id="cat-dropdown-label">Alla yrkesområden</span>
+                  <span data-icon="chevronDown"></span>
+                </button>
+                <div id="cat-dropdown-menu" class="dropdown-menu hidden"></div>
+              </div>
+
+              <select id="search-published" class="select" aria-label="Publiceringsdatum">
+                <option value="all" selected>Alla aktiva</option>
+                <option value="30">Senaste 30 dagarna</option>
+                <option value="7">Senaste 7 dagarna</option>
+                <option value="1">Senaste 24 timmarna</option>
+              </select>
+
+              <button type="button" id="search-submit-btn" class="btn btn-primary">
+                <span data-icon="search"></span>
+                Sök
+              </button>
+            </div>
+
+            <div class="search-meta-row">
+              <div class="row">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="search-realistic" checked>
+                  <span>Endast realistiska jobb (mitt CV)</span>
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="search-remote">
+                  <span>Endast distansarbete</span>
+                </label>
+                <div id="active-chips" class="chips-row"></div>
+              </div>
+              <button type="button" id="search-reset-btn" class="btn btn-ghost btn-xs">Rensa filter</button>
+            </div>
+          </div>
+
+          <div class="split-pane">
+            <div class="job-feed-col">
+              <div class="feed-summary-bar">
+                <span id="results-summary">Hämtar annonser från Arbetsförmedlingen...</span>
+                <span id="results-actions"></span>
+              </div>
+              <div id="job-list" class="job-feed-list"></div>
+            </div>
+            <div id="job-detail" class="job-detail-col"></div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 2: AI MATCHNING ==================== -->
+        <section id="view-agent" class="view-panel">
+          <div class="view-scroll">
+            <div class="stack" style="max-width: 1120px; margin: 0 auto;">
+              <div class="card">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title">AI Jobb-agent</h2>
+                    <p class="card-subtitle">Gemini analyserar aktuella annonser från Arbetsförmedlingen, filtrerar bort orealistiska krav och rankar de bästa matchningarna mot ditt CV.</p>
+                  </div>
+                  <button type="button" id="run-agent-btn" class="btn btn-primary">
+                    <span data-icon="sparkles"></span>
+                    Hitta toppmatchningar
+                  </button>
+                </div>
+
+                <div class="grid-3">
+                  <div>
+                    <label for="agent-q" class="field-label">Fokus / önskat arbete (valfritt)</label>
+                    <input type="text" id="agent-q" class="input" placeholder="T.ex. butik, kundservice, lager, hotell...">
+                  </div>
+                  <div>
+                    <label for="agent-region" class="field-label">Region / Län</label>
+                    <select id="agent-region" class="select"></select>
+                  </div>
+                  <div>
+                    <label for="agent-days" class="field-label">Tidsperiod</label>
+                    <select id="agent-days" class="select">
+                      <option value="all" selected>Alla aktiva annonser</option>
+                      <option value="30">Senaste 30 dagarna</option>
+                      <option value="7">Senaste 7 dagarna</option>
+                    </select>
+                  </div>
+                </div>
+                <div id="agent-status" style="margin-top: 12px; font-size: 12.5px; color: var(--text-secondary);"></div>
+              </div>
+
+              <div id="agent-results" class="grid-2"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 3: AUTO-ANSÖKAN (BATCH) ==================== -->
+        <section id="view-batch" class="view-panel">
+          <div class="view-scroll">
+            <div class="stack" style="max-width: 1160px; margin: 0 auto;">
+              <div class="card">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title">Auto-Ansökan (Batch Studio)</h2>
+                    <p class="card-subtitle">Skräddarsyr brev med Gemini och skickar ansökningar automatiskt via den inbyggda Playwright-motorn med 50s watchdog-timeout, skärmdumpar och direkt stopp-kontroll.</p>
+                  </div>
+                  <button type="button" id="copy-search-filters-btn" class="btn btn-secondary btn-sm">
+                    Hämta filter från Sök jobb
+                  </button>
+                </div>
+
+                <div class="grid-4" style="margin-bottom: 12px;">
+                  <div>
+                    <label for="auto-q" class="field-label">Sökord / yrke</label>
+                    <input type="text" id="auto-q" class="input" placeholder="T.ex. butik, service, lager...">
+                  </div>
+                  <div>
+                    <label for="auto-region" class="field-label">Region / Län</label>
+                    <select id="auto-region" class="select"></select>
+                  </div>
+                  <div>
+                    <label for="auto-cat" class="field-label">Yrkesområde</label>
+                    <select id="auto-cat" class="select"></select>
+                  </div>
+                  <div>
+                    <label for="auto-published" class="field-label">Publicerad</label>
+                    <select id="auto-published" class="select">
+                      <option value="all">Alla aktiva annonser</option>
+                      <option value="30">Senaste 30 dagarna</option>
+                      <option value="7">Senaste 7 dagarna</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="grid-3" style="margin-bottom: 16px; align-items: end;">
+                  <div>
+                    <label for="auto-limit" class="field-label">Antal jobb per körning (1–20)</label>
+                    <input type="number" id="auto-limit" class="input" min="1" max="20" value="5">
+                  </div>
+                  <div>
+                    <label for="auto-delay" class="field-label">Paus mellan jobb (sekunder)</label>
+                    <input type="number" id="auto-delay" class="input" min="1" max="30" value="4">
+                  </div>
+                  <div class="stack" style="gap: 7px; padding-bottom: 4px;">
+                    <label class="checkbox-label">
+                      <input type="checkbox" id="auto-realistic" checked>
+                      <span>Endast realistiska jobb (mitt CV)</span>
+                    </label>
+                    <label class="checkbox-label">
+                      <input type="checkbox" id="auto-skip-applied" checked>
+                      <span>Hoppa över redan sökta &amp; rena e-postjobb</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="row">
+                  <button type="button" id="auto-preview-btn" class="btn btn-secondary">
+                    <span data-icon="search"></span>
+                    Förhandsgranska kö
+                  </button>
+                  <button type="button" id="auto-start-btn" class="btn btn-success">
+                    <span data-icon="play"></span>
+                    Starta Auto-Ansökan
+                  </button>
+                  <button type="button" id="auto-stop-btn" class="btn btn-danger hidden">
+                    <span data-icon="stop"></span>
+                    Stoppa omedelbart
+                  </button>
+                </div>
+              </div>
+
+              <div class="batch-grid">
+                <div class="card">
+                  <div class="card-header">
+                    <div>
+                      <h3 class="card-title">Jobb i kö</h3>
+                      <p class="card-subtitle">Klicka på "Förhandsgranska kö" för att se vilka annonser som matchar.</p>
+                    </div>
+                  </div>
+                  <div id="auto-preview-list" class="stack" style="gap: 8px; max-height: 440px; overflow-y: auto;">
+                    <div style="font-size: 12.5px; color: var(--text-muted);">Ingen förhandsgranskning laddad ännu.</div>
+                  </div>
+                </div>
+
+                <div class="card">
+                  <div class="card-header">
+                    <div>
+                      <h3 class="card-title">Live-logg</h3>
+                      <p class="card-subtitle">Realtidssteg från den lokala bot-motorn.</p>
+                    </div>
+                    <button type="button" id="clear-auto-log-btn" class="btn btn-ghost btn-xs">Rensa</button>
+                  </div>
+                  <pre id="auto-log" class="console-box">Redo att starta Auto-Ansökan...</pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 4: SÖKTA JOBB ==================== -->
+        <section id="view-applied" class="view-panel">
+          <div class="view-scroll">
+            <div class="stack" style="max-width: 1120px; margin: 0 auto;">
+              <div id="applied-stats" class="grid-4"></div>
+
+              <div class="card" style="padding: 12px 16px;">
+                <div class="row-between">
+                  <div class="row" style="gap: 6px;">
+                    <button type="button" data-applied-filter="all" class="applied-filter-btn btn btn-primary btn-sm">Alla</button>
+                    <button type="button" data-applied-filter="sent" class="applied-filter-btn btn btn-secondary btn-sm">Skickade</button>
+                    <button type="button" data-applied-filter="failed" class="applied-filter-btn btn btn-secondary btn-sm">Misslyckades / Åtgärd</button>
+                  </div>
+                  <div class="row">
+                    <button type="button" id="retry-all-failed-btn" class="btn btn-accent-soft btn-sm">
+                      <span data-icon="refresh"></span>
+                      Kör om alla misslyckade
+                    </button>
+                    <button type="button" id="clear-applied-btn" class="btn btn-danger-soft btn-sm">
+                      <span data-icon="trash"></span>
+                      Rensa historik
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="applied-list" class="stack" style="gap: 10px;"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 5: PROFIL & INSTÄLLNINGAR ==================== -->
+        <section id="view-settings" class="view-panel">
+          <div class="view-scroll">
+            <div style="max-width: 1040px; margin: 0 auto;">
+              <div class="row-between" style="margin-bottom: 14px;">
+                <div class="subtabs" style="margin-bottom: 0;">
+                  <button type="button" class="subtab-btn active" data-subtab="profile">Profil, CV &amp; Brev</button>
+                  <button type="button" class="subtab-btn" data-subtab="ai">Gemini AI &amp; Träning</button>
+                  <button type="button" class="subtab-btn" data-subtab="forms">Formulär &amp; AI-minne</button>
+                  <button type="button" class="subtab-btn" data-subtab="engine">Motor &amp; Backup</button>
+                </div>
+                <button type="button" id="save-profile-btn" class="btn btn-success">
+                  <span data-icon="save"></span>
+                  Spara ändringar
+                </button>
+              </div>
+
+              <!-- Sub-tab 1: Profile, CV & Letter -->
+              <div id="subtab-profile" class="settings-pane active">
+                <div class="card stack">
+                  <div>
+                    <h2 class="card-title">Kontaktuppgifter &amp; Ton</h2>
+                    <p class="card-subtitle">Används i både Gemini-genererade personliga brev och automatisk formulärifyllnad.</p>
+                  </div>
+                  <div class="grid-3">
+                    <div>
+                      <label for="prof-name" class="field-label">Fullständigt namn</label>
+                      <input type="text" id="prof-name" class="input">
+                    </div>
+                    <div>
+                      <label for="prof-email" class="field-label">E-post</label>
+                      <input type="email" id="prof-email" class="input">
+                    </div>
+                    <div>
+                      <label for="prof-phone" class="field-label">Telefonnummer</label>
+                      <input type="text" id="prof-phone" class="input">
+                    </div>
+                    <div>
+                      <label for="prof-city" class="field-label">Ort / Stad</label>
+                      <input type="text" id="prof-city" class="input">
+                    </div>
+                    <div>
+                      <label for="prof-postal" class="field-label">Postnummer</label>
+                      <input type="text" id="prof-postal" class="input" placeholder="T.ex. 111 22">
+                    </div>
+                    <div>
+                      <label for="prof-address" class="field-label">Gatuadress (valfritt)</label>
+                      <input type="text" id="prof-address" class="input">
+                    </div>
+                    <div>
+                      <label for="prof-link" class="field-label">LinkedIn / Portfolio-länk</label>
+                      <input type="url" id="prof-link" class="input">
+                    </div>
+                    <div>
+                      <label for="prof-tone" class="field-label">Ton i ansökningar</label>
+                      <select id="prof-tone" class="select">
+                        <option value="Professionell, varm och engagerad">Professionell, varm och engagerad</option>
+                        <option value="Kortfattad, rakt på sak och förtroendeingivande">Kortfattad och rakt på sak</option>
+                        <option value="Energisk, serviceinriktad och positiv">Energisk, serviceinriktad och positiv</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label for="prof-lang" class="field-label">Språk</label>
+                      <select id="prof-lang" class="select">
+                        <option value="Svenska">Svenska (auto Engelska om annonsen är på engelska)</option>
+                        <option value="Endast Svenska">Endast Svenska</option>
+                        <option value="Engelska">Engelska</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="card stack">
+                  <div class="row-between">
+                    <div>
+                      <h3 class="card-title">Ditt CV (PDF)</h3>
+                      <p id="cv-file-status" class="card-subtitle">Laddar CV-status...</p>
+                    </div>
+                    <div class="row">
+                      <button type="button" id="upload-cv-btn" class="btn btn-secondary btn-sm">
+                        <span data-icon="upload"></span>
+                        Ladda upp egen PDF
+                      </button>
+                      <button type="button" id="open-cv-pdf-btn" class="btn btn-accent-soft btn-sm">
+                        <span data-icon="external"></span>
+                        Öppna PDF
+                      </button>
+                      <button type="button" id="reset-cv-pdf-btn" class="btn btn-ghost btn-sm">
+                        Återskapa från text
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label for="prof-cv-summary" class="field-label">CV-text (används av AI-matchning och som mall om du inte laddat upp egen PDF)</label>
+                    <textarea id="prof-cv-summary" rows="7" class="textarea"></textarea>
+                  </div>
+
+                  <div>
+                    <label for="prof-letter" class="field-label">Standard personligt brev (grundmall som Gemini skräddarsyr)</label>
+                    <textarea id="prof-letter" rows="8" class="textarea"></textarea>
+                  </div>
+
+                  <div>
+                    <label for="prof-notes" class="field-label">Extra instruktioner till Gemini (valfritt)</label>
+                    <textarea id="prof-notes" rows="2" class="textarea" placeholder="T.ex. nämn alltid att jag kan börja omgående..."></textarea>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Sub-tab 2: Gemini AI & Training -->
+              <div id="subtab-ai" class="settings-pane">
+                <div class="card stack">
+                  <div>
+                    <h2 class="card-title">Gemini API-nyckel</h2>
+                    <p class="card-subtitle">Lagras lokalt och krypterat via Windows-skydd på din dator (aldrig i källkoden).</p>
+                  </div>
+                  <div class="sub-panel accent stack" style="gap: 10px;">
+                    <div class="row" style="align-items: flex-end;">
+                      <div style="flex: 1; min-width: 240px;">
+                        <label for="prof-apikey" class="field-label">API-nyckel (AQ... / AIza...)</label>
+                        <input type="password" id="prof-apikey" class="input mono" placeholder="Klistra in din Gemini API-nyckel">
+                      </div>
+                      <button type="button" id="toggle-apikey-btn" class="btn btn-secondary">
+                        <span data-icon="eye"></span>
+                        Visa / Dölj
+                      </button>
+                      <button type="button" id="test-apikey-btn" class="btn btn-primary">
+                        <span data-icon="key"></span>
+                        Testa anslutning
+                      </button>
+                    </div>
+                    <div id="apikey-test-status" class="hidden"></div>
+                  </div>
+                </div>
+
+                <div class="card stack">
+                  <div class="card-header" style="margin-bottom: 0;">
+                    <div>
+                      <h3 class="card-title">AI-träning: Skanna 200 jobbannonser</h3>
+                      <p class="card-subtitle">Hämtar 200 aktuella annonser från Arbetsförmedlingen, jämför mot ditt AI-minne och föreslår vanliga kontrollfrågor att spara.</p>
+                    </div>
+                    <button type="button" id="train-scan-btn" class="btn btn-primary">
+                      <span data-icon="brain"></span>
+                      Skanna 200 annonser
+                    </button>
+                  </div>
+                  <div id="train-status" style="font-size: 12.5px; color: var(--text-secondary);"></div>
+                  <div id="train-questions-list" class="stack" style="gap: 10px;"></div>
+                  <div id="train-save-all-wrap" class="hidden">
+                    <button type="button" id="train-save-all-btn" class="btn btn-success">
+                      <span data-icon="save"></span>
+                      Spara alla ifyllda svar till AI-minne
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Sub-tab 3: Forms, Axfood & AI Memory -->
+              <div id="subtab-forms" class="settings-pane">
+                <div class="card stack">
+                  <div>
+                    <h2 class="card-title">Profilfakta för automatiska ansökningsformulär</h2>
+                    <p class="card-subtitle">Används automatiskt vid formulärifyllnad hos Teamtailor, Varbi, ReachMee, Axfood/Willys, Hemköp, Lidl m.fl.</p>
+                  </div>
+                  <div class="grid-3">
+                    <div>
+                      <label for="fact-salutation" class="field-label">Tilltal</label>
+                      <select id="fact-salutation" class="select">
+                        <option value="Herr">Herr</option>
+                        <option value="Fru">Fru</option>
+                        <option value="Vill ej ange">Vill ej ange</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label for="fact-source" class="field-label">Var hittade du tjänsten?</label>
+                      <input type="text" id="fact-source" class="input">
+                    </div>
+                    <div>
+                      <label for="fact-visibility" class="field-label">Kandidatprofil / Talangpool</label>
+                      <select id="fact-visibility" class="select">
+                        <option value="Enbart för tjänster som jag aktivt söker">Enbart för tjänster som jag aktivt söker</option>
+                        <option value="Ja, inom Sverige">Ja, inom Sverige</option>
+                        <option value="Ja, globalt">Ja, globalt</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label for="fact-age" class="field-label">Ålder</label>
+                      <input type="text" id="fact-age" class="input">
+                    </div>
+                    <div>
+                      <label for="fact-license" class="field-label">Körkort</label>
+                      <select id="fact-license" class="select">
+                        <option value="Inget körkort">Inget körkort</option>
+                        <option value="B-körkort">B-körkort</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label for="fact-forklift" class="field-label">Truckkort</label>
+                      <select id="fact-forklift" class="select">
+                        <option value="Inget truckkort">Inget truckkort</option>
+                        <option value="Truckkort A+B">Truckkort A+B</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label for="fact-workpermit" class="field-label">Arbetstillstånd i Sverige</label>
+                      <select id="fact-workpermit" class="select">
+                        <option value="Ja">Ja</option>
+                        <option value="Nej">Nej</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label for="fact-salary" class="field-label">Löneanspråk</label>
+                      <input type="text" id="fact-salary" class="input">
+                    </div>
+                    <div>
+                      <label for="fact-start" class="field-label">Tillgänglighet / Startdatum</label>
+                      <input type="text" id="fact-start" class="input">
+                    </div>
+                  </div>
+
+                  <div class="sub-panel warn stack" style="gap: 10px;">
+                    <div>
+                      <h4 style="margin: 0; font-size: 13.5px; font-weight: 700;">Axfood-inloggning (Willys, Hemköp, Snabbgross, Dagab)</h4>
+                      <p class="card-subtitle">Krypteras lokalt på din dator och används när boten stöter på Axfoods kandidatprofil.</p>
+                    </div>
+                    <div class="grid-2">
+                      <div>
+                        <label for="prof-axfood-email" class="field-label">Axfood e-post</label>
+                        <input type="email" id="prof-axfood-email" class="input">
+                      </div>
+                      <div>
+                        <label for="prof-axfood-password" class="field-label">Axfood lösenord</label>
+                        <input type="password" id="prof-axfood-password" class="input">
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="sub-panel stack" style="gap: 12px;">
+                    <h4 style="margin: 0; font-size: 13.5px; font-weight: 700;">Axfood / Butik Frågeformulär (standardvärden)</h4>
+                    <div class="grid-3">
+                      <div>
+                        <label for="ax-worked-before" class="field-label">Tidigare arbetat i Axfoodkoncernen?</label>
+                        <select id="ax-worked-before" class="select">
+                          <option value="Nej">Nej</option>
+                          <option value="Ja">Ja</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label for="ax-working-now" class="field-label">Arbetar inom Axfood idag?</label>
+                        <select id="ax-working-now" class="select">
+                          <option value="Nej">Nej</option>
+                          <option value="Ja">Ja</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label for="ax-pid-country" class="field-label">Personnummer från land</label>
+                        <select id="ax-pid-country" class="select">
+                          <option value="Sverige">Sverige</option>
+                          <option value="Annat">Annat</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label for="ax-pid-type" class="field-label">Typ av personnummer</label>
+                        <select id="ax-pid-type" class="select">
+                          <option value="Personnummer">Personnummer</option>
+                          <option value="Samordningsnummer">Samordningsnummer</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label for="ax-pid-number" class="field-label">Personnummer (YYYYMMDD-NNNN)</label>
+                        <input type="password" id="ax-pid-number" class="input mono">
+                      </div>
+                      <div>
+                        <label for="ax-sales-exp" class="field-label">Erfarenhet av sälj och service</label>
+                        <select id="ax-sales-exp" class="select">
+                          <option value="3-Längre än 1 år">3-Längre än 1 år</option>
+                          <option value="2-Mindre än 1 år">2-Mindre än 1 år</option>
+                          <option value="1-Ingen erfarenhet">1-Ingen erfarenhet</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label for="ax-grocery-exp" class="field-label">Erfarenhet inom dagligvaruhandel</label>
+                        <select id="ax-grocery-exp" class="select">
+                          <option value="1-Ingen erfarenhet">1-Ingen erfarenhet</option>
+                          <option value="2-Mindre än 1 år">2-Mindre än 1 år</option>
+                          <option value="3-Längre än 1 år">3-Längre än 1 år</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="row" style="gap: 18px;">
+                      <label class="checkbox-label"><input type="checkbox" id="ax-shift-early"> Tidig morgon (kl 06)</label>
+                      <label class="checkbox-label"><input type="checkbox" id="ax-shift-day"> Dagtid</label>
+                      <label class="checkbox-label"><input type="checkbox" id="ax-shift-evening"> Kvällar</label>
+                      <label class="checkbox-label"><input type="checkbox" id="ax-shift-weekend"> Helger</label>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="card stack">
+                  <div>
+                    <h3 class="card-title">Egna sparade svar (AI-minne)</h3>
+                    <p class="card-subtitle">Återkommande kontrollfrågor som boten och Gemini alltid följer exakt.</p>
+                  </div>
+                  <div class="row">
+                    <input type="text" id="qa-new-q" class="input" style="flex: 2; min-width: 220px;" placeholder="Fråga (t.ex. Kan du visa utdrag ur belastningsregistret?)">
+                    <input type="text" id="qa-new-a" class="input" style="flex: 1; min-width: 140px;" placeholder="Ditt svar (t.ex. Ja)">
+                    <button type="button" id="qa-add-btn" class="btn btn-primary">
+                      <span data-icon="plus"></span>
+                      Lägg till
+                    </button>
+                  </div>
+                  <div id="qa-list" class="stack" style="gap: 7px;"></div>
+                </div>
+              </div>
+
+              <!-- Sub-tab 4: Engine & Backup -->
+              <div id="subtab-engine" class="settings-pane">
+                <div class="card stack">
+                  <div class="card-header" style="margin-bottom: 0;">
+                    <div>
+                      <h2 class="card-title">Inbyggd Auto-Apply Motor v4.0</h2>
+                      <p class="card-subtitle">Körs direkt inuti skrivbordsappen — inga separata .bat-filer eller kommandofönster behövs längre.</p>
+                    </div>
+                    <span id="engine-settings-badge" class="badge badge-neutral">Kontrollerar...</span>
+                  </div>
+
+                  <div class="sub-panel stack" style="gap: 10px;">
+                    <div class="row-between">
+                      <div>
+                        <div style="font-size: 12.5px; font-weight: 700;">Aktiv webbläsarmotor</div>
+                        <div id="engine-browser-detail" style="font-size: 12px; color: var(--text-secondary);">Kontrollerar...</div>
+                      </div>
+                      <div class="row">
+                        <button type="button" id="recheck-engine-btn" class="btn btn-secondary btn-sm">
+                          <span data-icon="refresh"></span>
+                          Kontrollera
+                        </button>
+                        <button type="button" id="install-browser-btn" class="btn btn-accent-soft btn-sm">
+                          <span data-icon="download"></span>
+                          Installera / reparera Chromium
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="stack" style="gap: 10px;">
+                    <label class="checkbox-label">
+                      <input type="checkbox" id="admin-auto-submit-toggle" checked>
+                      <span>Klicka automatiskt på Skicka / Ansök (Auto-submit)</span>
+                    </label>
+                    <label class="checkbox-label">
+                      <input type="checkbox" id="admin-show-browser-toggle">
+                      <span>Visa webbläsarfönstret som standard (avstängd = tyst i bakgrunden)</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="card stack">
+                  <div>
+                    <h3 class="card-title">Säkerhet, Lagring &amp; Backup</h3>
+                    <p id="storage-info-text" class="card-subtitle">All data sparas lokalt i din Windows AppData-mapp.</p>
+                  </div>
+                  <div class="row">
+                    <button type="button" id="export-backup-btn" class="btn btn-secondary">
+                      <span data-icon="download"></span>
+                      Exportera backup (.json)
+                    </button>
+                    <button type="button" id="import-backup-btn" class="btn btn-secondary">
+                      <span data-icon="upload"></span>
+                      Importera backup (.json)
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+      </main>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: AI APPLICATION & TEST ==================== -->
+  <div id="ai-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h3 id="ai-modal-title" class="card-title">AI-ansökan</h3>
+          <p id="ai-modal-sub" class="card-subtitle"></p>
+        </div>
+        <button type="button" id="ai-modal-close" class="icon-btn" aria-label="Stäng">
+          <span data-icon="x"></span>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div id="ai-test-picker-wrap" class="hidden">
+          <label for="ai-test-job-select" class="field-label">Välj jobb att testa på</label>
+          <select id="ai-test-job-select" class="select"></select>
+        </div>
+
+        <div id="ai-modal-status" class="hidden"></div>
+
+        <div id="ai-modal-steps" class="step-feed hidden"></div>
+
+        <div>
+          <div class="row-between" style="margin-bottom: 6px;">
+            <label for="ai-letter" class="field-label" style="margin: 0;">Personligt brev <span id="ai-letter-words" class="badge badge-neutral" style="margin-left: 6px;">0 ord</span></label>
+            <button type="button" id="ai-regenerate-btn" class="btn btn-ghost btn-xs" style="color: var(--accent-text);">
+              <span data-icon="sparkles"></span>
+              Skräddarsy igen med Gemini
+            </button>
+          </div>
+          <textarea id="ai-letter" rows="12" class="textarea"></textarea>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <div class="row">
+          <button type="button" id="ai-copy-btn" class="btn btn-secondary btn-sm">
+            <span data-icon="copy"></span>
+            Kopiera brev
+          </button>
+          <button type="button" id="ai-open-url-btn" class="btn btn-secondary btn-sm">
+            <span data-icon="external"></span>
+            Öppna annons
+          </button>
+        </div>
+        <div class="row">
+          <button type="button" id="ai-cancel-bot-btn" class="btn btn-danger btn-sm hidden">
+            <span data-icon="stop"></span>
+            Avbryt bot
+          </button>
+          <button type="button" id="ai-send-visible-btn" class="btn btn-accent-soft btn-sm">
+            <span data-icon="eye"></span>
+            Kör synligt
+          </button>
+          <button type="button" id="ai-send-auto-btn" class="btn btn-success btn-sm">
+            <span data-icon="bot"></span>
+            Skicka med Auto-bot
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: SNAPSHOT & LOG VIEWER ==================== -->
+  <div id="snapshot-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog wide">
+      <div class="modal-header">
+        <div>
+          <h3 id="snap-title" class="card-title">Ansökningsdetaljer</h3>
+          <p id="snap-sub" class="card-subtitle"></p>
+        </div>
+        <button type="button" id="snap-close" class="icon-btn" aria-label="Stäng">
+          <span data-icon="x"></span>
+        </button>
+      </div>
+      <div id="snap-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

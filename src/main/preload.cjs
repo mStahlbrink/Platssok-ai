@@ -1,0 +1,48 @@
+// Secure Electron Preload Bridge (CommonJS, contextIsolation: true, sandbox: true)
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('platssokAPI', {
+  // Bootstrap & Environment
+  getAppInfo: () => ipcRenderer.invoke('app:info'),
+  setThemeOverlay: (theme) => ipcRenderer.invoke('app:set-theme-overlay', theme),
+  openExternal: (url) => ipcRenderer.invoke('app:open-external', url),
+  notify: (title, body) => ipcRenderer.invoke('app:notify', { title, body }),
+
+  // Storage: Profile, Settings, Applied History, CV PDF, Backup
+  loadState: () => ipcRenderer.invoke('storage:load-all'),
+  saveProfile: (profile) => ipcRenderer.invoke('storage:save-profile', profile),
+  saveSettings: (settings) => ipcRenderer.invoke('storage:save-settings', settings),
+  deleteAppliedJob: (jobId) => ipcRenderer.invoke('storage:delete-applied', jobId),
+  clearAppliedJobs: () => ipcRenderer.invoke('storage:clear-applied'),
+  getScreenshot: (jobId) => ipcRenderer.invoke('storage:get-screenshot', jobId),
+
+  uploadCvPdf: () => ipcRenderer.invoke('cv:upload-dialog'),
+  openCvPdf: () => ipcRenderer.invoke('cv:open'),
+  resetCvPdf: () => ipcRenderer.invoke('cv:reset'),
+
+  exportBackup: () => ipcRenderer.invoke('backup:export'),
+  importBackup: () => ipcRenderer.invoke('backup:import'),
+
+  // Arbetsförmedlingen JobTech API
+  searchJobs: (opts) => ipcRenderer.invoke('jobs:search', opts),
+  getOccupationFields: () => ipcRenderer.invoke('jobs:occupation-fields'),
+
+  // Gemini AI
+  testGeminiKey: (apiKey) => ipcRenderer.invoke('gemini:test', apiKey),
+  tailorCoverLetter: (job) => ipcRenderer.invoke('gemini:tailor-letter', job),
+  runJobAgent: (opts) => ipcRenderer.invoke('gemini:rank-jobs', opts),
+  scanTrainingQuestions: (opts) => ipcRenderer.invoke('gemini:scan-training', opts),
+
+  // Built-in Auto-Apply Bot Engine (Playwright)
+  getEngineStatus: () => ipcRenderer.invoke('bot:status'),
+  installBrowser: () => ipcRenderer.invoke('bot:install-browser'),
+  runSingleAutoApply: (args) => ipcRenderer.invoke('bot:apply-single', args),
+  cancelAutoApply: () => ipcRenderer.invoke('bot:cancel'),
+
+  // Real-time Main -> Renderer Events
+  onAutoApplyStep: (cb) => {
+    const listener = (_event, data) => cb(data);
+    ipcRenderer.on('bot:step', listener);
+    return () => ipcRenderer.removeListener('bot:step', listener);
+  }
+});

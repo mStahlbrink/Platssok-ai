@@ -1,0 +1,72 @@
+{
+  "name": "platssok-ai-desktop",
+  "version": "4.0.0",
+  "private": true,
+  "type": "module",
+  "description": "PlatsSök AI — Modern Windows desktop app for Arbetsförmedlingen job search, Gemini AI matching, and automated Playwright job applications",
+  "author": "PlatsSök AI",
+  "main": "src/main/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test tests/*.test.mjs",
+    "icon": "node scripts/generate-icon.mjs",
+    "install-browsers": "npx playwright install chromium",
+    "build:win": "electron-builder --win"
+  },
+  "dependencies": {
+    "playwright": "^1.66.1"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "se.platssok.ai.desktop",
+    "productName": "PlatsSök AI",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json",
+      "!legacy/**",
+      "!local-profile-seed.json",
+      "!tests/**",
+      "!scripts/**"
+    ],
+    "asarUnpack": [
+      "node_modules/playwright/**",
+      "node_modules/playwright-core/**"
+    ],
+    "win": {
+      "icon": "assets/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "artifactName": "PlatsSok-AI-Setup-${version}.exe",
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "PlatsSök AI"
+    },
+    "portable": {
+      "artifactName": "PlatsSok-AI-Portable-${version}.exe"
+    }
+  }
+}

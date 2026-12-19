@@ -1,0 +1,9 @@
+node_modules/
+release/
+dist/
+legacy/
+local-profile-seed.json
+.auto-apply-session.json
+.env
+.env.local
+*.log
