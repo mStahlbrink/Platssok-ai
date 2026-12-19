@@ -24,6 +24,16 @@ Run unit tests:
 npm test
 ```
 
+## Automatic Updates
+
+Every push to `main` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which automatically:
+1. Runs `npm test`.
+2. Increments the build version (`<major>.<minor>.<run_number>`).
+3. Builds the Windows NSIS installer, portable `.exe`, `.blockmap`, and `latest.yml`.
+4. Publishes a new GitHub Release.
+
+Installed desktop copies (installed via `PlatsSok-AI-Setup-*.exe`) check GitHub Releases automatically on launch and every 30 minutes, download updates in the background, and prompt with a one-click **Starta om & uppdatera** button.
+
 ## Build Windows Installers
 
 ```bash

@@ -22,6 +22,7 @@ import {
   installPlaywrightChromium
 } from './auto-apply-bot.js';
 import { createFormattedPdfBase64 } from './pdf-generator.js';
+import { AppUpdater } from './updater.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -30,6 +31,7 @@ const ROOT_DIR = path.resolve(__dirname, '..', '..');
 let mainWindow = null;
 let storage = null;
 let autoEngine = null;
+let appUpdater = null;
 
 // Ensure dev mode and packaged Windows installer always share the exact same %APPDATA%\PlatsSök AI folder
 app.setName('PlatsSök AI');
@@ -315,6 +317,11 @@ function registerIpcHandlers() {
     return { stopped };
   });
 
+  // Auto-Updater (GitHub Releases)
+  ipcMain.handle('updater:state', () => appUpdater.getState());
+  ipcMain.handle('updater:check', () => appUpdater.checkForUpdates({ manual: true }));
+  ipcMain.handle('updater:install', () => appUpdater.quitAndInstall());
+
   ipcMain.handle('bot:apply-single', async (_event, { job, coverLetter, forceHeadless, forceShowBrowser } = {}) => {
     const profile = storage.loadProfile();
     const settings = storage.loadSettings();
@@ -444,8 +451,16 @@ app.on('second-instance', () => {
 app.whenReady().then(() => {
   storage = new DesktopStorage(app.getPath('userData'), { safeStorage });
   autoEngine = new AutoApplyEngine(storage.sessionFile);
+  appUpdater = new AppUpdater({
+    onStatusChange: (status) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('updater:status', status);
+      }
+    }
+  });
   registerIpcHandlers();
   createWindow();
+  appUpdater.startPeriodicChecks();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -453,6 +468,7 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', async () => {
+  appUpdater?.stopPeriodicChecks();
   if (autoEngine?.isRunning()) {
     await autoEngine.cancelActiveRun().catch(() => {});
   }

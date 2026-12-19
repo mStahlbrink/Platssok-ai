@@ -10,6 +10,7 @@ import { buildJobSearchParams, deduplicateJobs, classifyApplicationMethod } from
 import { parseGeminiJson } from '../src/main/gemini-service.js';
 import { decideBooleanAnswer, matchSelectAnswer, makeShortName, detectBrowserEngine } from '../src/main/auto-apply-bot.js';
 import { DesktopStorage } from '../src/main/storage.js';
+import { compareSemver } from '../src/main/semver.js';
 
 test('PDF generator preserves Swedish åäöÅÄÖ via WinAnsiEncoding and wraps long paragraphs across pages', () => {
   const longPara =
@@ -140,4 +141,11 @@ test('DesktopStorage performs atomic read/write for profile, settings, applied j
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('SemVer comparator handles release version ordering accurately', () => {
+  assert.equal(compareSemver('4.0.1', '4.0.0'), 1);
+  assert.equal(compareSemver('v4.0.12', '4.0.2'), 1);
+  assert.equal(compareSemver('4.0.0', '4.0.0'), 0);
+  assert.equal(compareSemver('4.0.1', '4.1.0'), -1);
 });

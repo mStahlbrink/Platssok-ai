@@ -39,10 +39,20 @@ contextBridge.exposeInMainWorld('platssokAPI', {
   runSingleAutoApply: (args) => ipcRenderer.invoke('bot:apply-single', args),
   cancelAutoApply: () => ipcRenderer.invoke('bot:cancel'),
 
+  // Auto-Updater (GitHub Releases)
+  getUpdaterState: () => ipcRenderer.invoke('updater:state'),
+  checkForUpdates: () => ipcRenderer.invoke('updater:check'),
+  installUpdate: () => ipcRenderer.invoke('updater:install'),
+
   // Real-time Main -> Renderer Events
   onAutoApplyStep: (cb) => {
     const listener = (_event, data) => cb(data);
     ipcRenderer.on('bot:step', listener);
     return () => ipcRenderer.removeListener('bot:step', listener);
+  },
+  onUpdaterStatus: (cb) => {
+    const listener = (_event, data) => cb(data);
+    ipcRenderer.on('updater:status', listener);
+    return () => ipcRenderer.removeListener('updater:status', listener);
   }
 });

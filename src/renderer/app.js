@@ -34,6 +34,7 @@ const state = {
   searchReqSeq: 0,
   engineReady: false,
   engineInfo: null,
+  updaterState: null,
   autoRunning: false,
   autoStopRequested: false,
   pendingClearApplied: false,
@@ -164,6 +165,88 @@ function switchSubtab(subtab) {
   document.querySelectorAll('.settings-pane').forEach((p) => {
     p.classList.toggle('active', p.id === `subtab-${subtab}`);
   });
+}
+
+// ==================== AUTO-UPDATER UI ====================
+function renderUpdaterState(u) {
+  if (!u) return;
+  state.updaterState = u;
+
+  const badge = $('updater-settings-badge');
+  const statusEl = $('updater-settings-status');
+  const installSettingsBtn = $('install-update-settings-btn');
+  const titleBtn = $('titlebar-update-btn');
+  const titleLabel = $('titlebar-update-label');
+  const sideCard = $('sidebar-update-card');
+  const sideTitle = $('sidebar-update-title');
+  const sideMsg = $('sidebar-update-msg');
+  const sideProgWrap = $('sidebar-update-progress-wrap');
+  const sideBar = $('sidebar-update-bar');
+  const sideBtn = $('sidebar-update-action-btn');
+
+  if (badge) {
+    badge.textContent =
+      u.status === 'downloaded'
+        ? `v${u.availableVersion} redo`
+        : u.status === 'downloading'
+          ? `Laddar ner ${u.progress}%`
+          : `v${u.currentVersion}`;
+    badge.className = `badge ${
+      u.status === 'downloaded'
+        ? 'badge-success'
+        : u.status === 'downloading' || u.status === 'available'
+          ? 'badge-accent'
+          : u.status === 'error'
+            ? 'badge-warn'
+            : 'badge-neutral'
+    }`;
+  }
+
+  if (statusEl && u.message) {
+    const checkedSuffix = u.lastCheckedAt
+      ? ` (kontrollerad ${new Date(u.lastCheckedAt).toLocaleTimeString('sv-SE', { hour: '2-digit', minute: '2-digit' })})`
+      : '';
+    statusEl.textContent = `${u.message}${checkedSuffix}`;
+  }
+
+  installSettingsBtn?.classList.toggle('hidden', u.status !== 'downloaded');
+
+  if (u.status === 'downloaded') {
+    titleBtn?.classList.remove('hidden');
+    if (titleLabel) titleLabel.textContent = `Uppdatera till v${u.availableVersion}`;
+    sideCard?.classList.remove('hidden', 'downloading');
+    if (sideTitle) sideTitle.textContent = `Uppdatering v${u.availableVersion} klar`;
+    if (sideMsg) sideMsg.textContent = 'Starta om appen för att installera automatiskt.';
+    sideProgWrap?.classList.add('hidden');
+    if (sideBtn) {
+      sideBtn.textContent = 'Starta om & uppdatera';
+      sideBtn.className = 'btn btn-success btn-xs';
+      sideBtn.classList.remove('hidden');
+    }
+  } else if (u.status === 'downloading') {
+    titleBtn?.classList.add('hidden');
+    sideCard?.classList.remove('hidden');
+    sideCard?.classList.add('downloading');
+    if (sideTitle) sideTitle.textContent = `Laddar ner v${u.availableVersion || ''}...`;
+    if (sideMsg) sideMsg.textContent = `${u.progress || 0}% klart`;
+    sideProgWrap?.classList.remove('hidden');
+    if (sideBar) sideBar.style.width = `${u.progress || 0}%`;
+    sideBtn?.classList.add('hidden');
+  } else if (u.status === 'available' && !u.canAutoInstall) {
+    titleBtn?.classList.add('hidden');
+    sideCard?.classList.remove('hidden', 'downloading');
+    if (sideTitle) sideTitle.textContent = `Ny version v${u.availableVersion}`;
+    if (sideMsg) sideMsg.textContent = 'Finns redo på GitHub Releases.';
+    sideProgWrap?.classList.add('hidden');
+    if (sideBtn) {
+      sideBtn.textContent = 'Öppna GitHub Releases';
+      sideBtn.className = 'btn btn-primary btn-xs';
+      sideBtn.classList.remove('hidden');
+    }
+  } else {
+    titleBtn?.classList.add('hidden');
+    sideCard?.classList.add('hidden');
+  }
 }
 
 // ==================== ENGINE & GEMINI STATUS ====================
@@ -1515,6 +1598,37 @@ function bindEvents() {
   });
 
   $('recheck-engine-btn')?.addEventListener('click', refreshEngineStatus);
+
+  // Auto-Updater buttons
+  $('check-updates-btn')?.addEventListener('click', async () => {
+    const btn = $('check-updates-btn');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api.checkForUpdates();
+      renderUpdaterState(res);
+      if (res?.message) showToast(res.message, res.status === 'error' ? 'warn' : 'info');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  const triggerUpdateAction = async () => {
+    const u = state.updaterState;
+    if (u?.status === 'downloaded' && u.canAutoInstall) {
+      showToast('Startar om och installerar uppdatering...', 'info');
+      await api.installUpdate();
+    } else if (u?.releasesUrl) {
+      await api.openExternal(u.releasesUrl);
+    }
+  };
+  $('titlebar-update-btn')?.addEventListener('click', triggerUpdateAction);
+  $('sidebar-update-action-btn')?.addEventListener('click', triggerUpdateAction);
+  $('install-update-settings-btn')?.addEventListener('click', triggerUpdateAction);
+  $('open-releases-btn')?.addEventListener('click', () => {
+    api.openExternal(state.updaterState?.releasesUrl || 'https://github.com/mStahlbrink/Platssok-ai/releases');
+  });
+
+  api.onUpdaterStatus((u) => renderUpdaterState(u));
   $('install-browser-btn')?.addEventListener('click', async () => {
     const btn = $('install-browser-btn');
     if (btn) btn.disabled = true;
@@ -1637,6 +1751,7 @@ async function init() {
   // Live background checks
   refreshEngineStatus();
   verifyGeminiStatus(false);
+  api.getUpdaterState().then(renderUpdaterState).catch(() => {});
   api
     .getOccupationFields()
     .then((fields) => {

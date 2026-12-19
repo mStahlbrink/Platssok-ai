@@ -18,6 +18,10 @@
         <span id="titlebar-crumb" class="titlebar-crumb">Sök jobb</span>
       </div>
       <div class="titlebar-actions">
+        <button type="button" id="titlebar-update-btn" class="btn btn-success btn-xs hidden">
+          <span data-icon="download"></span>
+          <span id="titlebar-update-label">Uppdatera nu</span>
+        </button>
         <span class="kbd-hint" title="Fokusera jobbsök">Ctrl+K</span>
         <button type="button" id="open-test-modal-btn" class="btn btn-accent-soft btn-xs">
           <span data-icon="flask"></span>
@@ -63,6 +67,18 @@
         </div>
 
         <div class="sidebar-spacer"></div>
+
+        <!-- Auto-Update Banner (shown when update downloads or is ready) -->
+        <div id="sidebar-update-card" class="update-card hidden">
+          <div id="sidebar-update-title" class="update-card-title">Ny uppdatering</div>
+          <div id="sidebar-update-msg" class="update-card-msg"></div>
+          <div id="sidebar-update-progress-wrap" class="progress-track hidden">
+            <div id="sidebar-update-bar" class="progress-fill" style="width: 0%;"></div>
+          </div>
+          <button type="button" id="sidebar-update-action-btn" class="btn btn-success btn-xs hidden" style="width: 100%; margin-top: 4px;">
+            Starta om &amp; uppdatera
+          </button>
+        </div>
 
         <!-- Live Engine & AI Status Card -->
         <div class="status-panel">
@@ -684,6 +700,30 @@
                       <input type="checkbox" id="admin-show-browser-toggle">
                       <span>Visa webbläsarfönstret som standard (avstängd = tyst i bakgrunden)</span>
                     </label>
+                  </div>
+                </div>
+
+                <div class="card stack">
+                  <div class="card-header" style="margin-bottom: 0;">
+                    <div>
+                      <h3 class="card-title">Automatiska uppdateringar (GitHub)</h3>
+                      <p id="updater-settings-status" class="card-subtitle">Appen söker automatiskt efter nya versioner från GitHub Releases vid start och var 30:e minut.</p>
+                    </div>
+                    <span id="updater-settings-badge" class="badge badge-neutral">v4.0.0</span>
+                  </div>
+                  <div class="row">
+                    <button type="button" id="check-updates-btn" class="btn btn-secondary btn-sm">
+                      <span data-icon="refresh"></span>
+                      Sök efter uppdatering nu
+                    </button>
+                    <button type="button" id="install-update-settings-btn" class="btn btn-success btn-sm hidden">
+                      <span data-icon="download"></span>
+                      Starta om &amp; uppdatera
+                    </button>
+                    <button type="button" id="open-releases-btn" class="btn btn-ghost btn-sm">
+                      <span data-icon="external"></span>
+                      Visa GitHub Releases
+                    </button>
                   </div>
                 </div>
 
