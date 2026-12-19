@@ -36,8 +36,9 @@ contextBridge.exposeInMainWorld('platssokAPI', {
   exportBackup: () => ipcRenderer.invoke('backup:export'),
   importBackup: () => ipcRenderer.invoke('backup:import'),
 
-  // Arbetsförmedlingen JobTech API & 24h Radar
+  // Arbetsförmedlingen JobTech API, Commute & 24h Radar
   searchJobs: (opts) => ipcRenderer.invoke('jobs:search', opts),
+  fetchResRobotTrip: (opts) => ipcRenderer.invoke('commute:resrobot-trip', opts),
   scoreBatchJobs: (jobs) => ipcRenderer.invoke('jobs:score-batch', jobs),
   scanRadar: (opts) => ipcRenderer.invoke('radar:scan', opts),
   markRadarSeen: (jobIds) => ipcRenderer.invoke('radar:mark-seen', jobIds),
@@ -49,11 +50,14 @@ contextBridge.exposeInMainWorld('platssokAPI', {
   runJobAgent: (opts) => ipcRenderer.invoke('gemini:rank-jobs', opts),
   scanTrainingQuestions: (opts) => ipcRenderer.invoke('gemini:scan-training', opts),
 
-  // Built-in Auto-Apply Bot Engine (Playwright)
+  // Built-in Auto-Apply Bot Engine (Playwright) & Saved ATS Sessions
   getEngineStatus: () => ipcRenderer.invoke('bot:status'),
   installBrowser: () => ipcRenderer.invoke('bot:install-browser'),
   runSingleAutoApply: (args) => ipcRenderer.invoke('bot:apply-single', args),
   cancelAutoApply: () => ipcRenderer.invoke('bot:cancel'),
+  getAtsSessionStatus: () => ipcRenderer.invoke('bot:session-status'),
+  openAtsLoginSession: (args) => ipcRenderer.invoke('bot:open-login-session', args),
+  clearAtsSessions: () => ipcRenderer.invoke('bot:clear-sessions'),
 
   // Auto-Updater (GitHub Releases)
   getUpdaterState: () => ipcRenderer.invoke('updater:state'),
@@ -75,5 +79,10 @@ contextBridge.exposeInMainWorld('platssokAPI', {
     const listener = (_event, data) => cb(data);
     ipcRenderer.on('updater:status', listener);
     return () => ipcRenderer.removeListener('updater:status', listener);
+  },
+  onTrayScanRadar: (cb) => {
+    const listener = () => cb();
+    ipcRenderer.on('tray:scan-radar', listener);
+    return () => ipcRenderer.removeListener('tray:scan-radar', listener);
   }
 });

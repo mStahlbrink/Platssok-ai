@@ -10,7 +10,7 @@ export const DEFAULT_REGION_ID = 'oLT3_Q9p_3nn'; // Östergötlands län
 
 export const DEFAULT_CV_TEMPLATE = [
   'DITT NAMN',
-  'Din stad | Telefon | din.epost@exempel.se',
+  'Din stad | Telefon | din.epost@example.se',
   '',
   'PROFIL',
   'Serviceinriktad, ansvarsfull och lugn medarbetare med erfarenhet av kundbemötande,',
@@ -49,6 +49,7 @@ export const DEFAULT_PROFILE = {
   tone: 'Professionell, varm och engagerad',
   lang: 'Svenska',
   apiKey: '',
+  trafiklabApiKey: '',
   cvSummary: DEFAULT_CV_TEMPLATE,
   letter: DEFAULT_LETTER_TEMPLATE,
   notes: '',
@@ -87,6 +88,9 @@ export const DEFAULT_SETTINGS = {
   autoSubmit: true,
   showBrowser: false,
   autoReportIssues: true,
+  minimizeToTray: false,
+  startAtLogin: false,
+  atsSessionsSavedAt: null,
   issueInboxDir: '',
   homeCoords: null, // { query, lat, lon, label }
   hiddenJobIds: [],
@@ -110,7 +114,7 @@ export const DEFAULT_SETTINGS = {
   windowBounds: null
 };
 
-const SECRET_FIELDS = ['apiKey', 'axfoodPassword', 'personalNumber'];
+const SECRET_FIELDS = ['apiKey', 'trafiklabApiKey', 'axfoodPassword', 'personalNumber'];
 
 function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
@@ -293,6 +297,7 @@ export class DesktopStorage {
       regions: Array.isArray(preset.regions) ? preset.regions : [],
       categories: Array.isArray(preset.categories) ? preset.categories : [],
       radiusKm: Number(preset.radiusKm) || 0,
+      maxCommuteMin: Number(preset.maxCommuteMin) || 0,
       published: String(preset.published || 'all'),
       remote: !!preset.remote,
       realisticOnly: preset.realisticOnly !== false

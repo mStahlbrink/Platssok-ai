@@ -316,12 +316,63 @@ export async function testGeminiConnection(apiKey) {
   return { ok: true, model, reply: text.slice(0, 30) };
 }
 
-export async function generateTailoredCoverLetter(job, profile) {
+export const BANNED_CLICHES = [
+  'spindeln i nätet',
+  'brinner för',
+  'bollar i luften',
+  'jag är övertygad om att',
+  'med stort intresse läste jag',
+  'med stort intresse såg jag',
+  'passar som handen i handsken',
+  'framåtlutad',
+  'prestigelös',
+  'min passion för',
+  'tillföra mervärde',
+  'en spännande möjlighet',
+  'tveka inte att höra av er'
+];
+
+export function detectCoverLetterCliches(text) {
+  const lower = String(text || '').toLowerCase();
+  return BANNED_CLICHES.filter((phrase) => lower.includes(phrase));
+}
+
+export function extractRecentOpenings(appliedJobs = [], currentEmployer = '') {
+  if (!Array.isArray(appliedJobs) || !appliedJobs.length) return [];
+  const empNorm = String(currentEmployer || '')
+    .toLowerCase()
+    .replace(/\b(ab|sverige|sweden|group|koncernen)\b/g, '')
+    .trim()
+    .split(/\s+/)[0] || '';
+
+  const withLetters = appliedJobs.filter((x) => x && typeof x.coverLetter === 'string' && x.coverLetter.trim().length > 40);
+  // Prioritize applications to the same employer chain so branch applications always sound fresh
+  const sameChain = empNorm.length >= 3
+    ? withLetters.filter((x) => String(x.employer || '').toLowerCase().includes(empNorm))
+    : [];
+  const others = withLetters.filter((x) => !sameChain.includes(x));
+  const picked = [...sameChain.slice(0, 3), ...others.slice(0, 3)].slice(0, 5);
+
+  return picked
+    .map((x) => {
+      const cleaned = x.coverLetter
+        .replace(/^hej[^\n]*\n+/i, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const firstSentence = cleaned.split(/(?<=[.!?])\s+/)[0] || cleaned.slice(0, 120);
+      return firstSentence.slice(0, 130);
+    })
+    .filter(Boolean);
+}
+
+export async function generateTailoredCoverLetter(job, profile, recentAppliedJobs = []) {
   const desc = (job.description?.text || job.description?.text_formatted || '').slice(0, 2600);
   const qaText = (profile.customQA || []).map((x) => `- ${x.q}: ${x.a}`).join('\n');
+  const recentOpenings = extractRecentOpenings(recentAppliedJobs, job.employer?.name || '');
 
   const prompt = [
     'Skriv ett personligt, trovärdigt och naturligt personligt brev för följande jobbannons.',
+    'Brevet ska låta skrivet av en vanlig, pålitlig människa på naturlig vardagssvenska — INTE som en generisk AI-mall.',
     `Språkinstruktion: ${profile.lang || 'Svenska'}`,
     `Ton: ${profile.tone || 'Professionell, varm och engagerad'}`,
     '',
@@ -334,7 +385,7 @@ export async function generateTailoredCoverLetter(job, profile) {
     `Extra anteckningar: ${profile.notes || 'Inga'}`,
     qaText ? `Sparade fakta:\n${qaText}` : '',
     '',
-    'GRUNDBREV:',
+    'GRUNDBREV (använd endast som ton- och fakta inspiration, kopiera inte rakt av):',
     profile.letter || '',
     '',
     'JOBBANNONS:',
@@ -342,24 +393,51 @@ export async function generateTailoredCoverLetter(job, profile) {
     `Arbetsgivare: ${job.employer?.name || ''}`,
     `Ort: ${job.workplace_address?.municipality || ''}`,
     `Beskrivning:\n${desc}`,
+    recentOpenings.length
+      ? `\nUNDVIK UPPREPNING — sökanden har nyligen använt dessa öppningsmeningar i andra ansökningar, så börja med en HELT NY vinkel och ny meningsbyggnad:\n${recentOpenings.map((o) => `- "${o}"`).join('\n')}`
+      : '',
     '',
-    'REGLER:',
-    '- Skriv max 250–320 ord.',
+    'STIL- & ANTI-KLYSCHAREGLER:',
+    '- Skriv 3 korta, tydliga stycken (totalt 160–240 ord).',
+    '- Knyt konkret an till arbetsuppgifterna i annonsen och varför sökanden skulle trivas i just den här rollen.',
+    '- ANVÄND ALDRIG utslitna floskler/AI-klyschor som: "spindeln i nätet", "brinner för", "många bollar i luften", "med stort intresse läste jag", "jag är övertygad om att", "passar som handen i handsken", "framåtlutad", "prestigelös", "min passion för", "en spännande möjlighet", "tillföra mervärde".',
     '- Hitta INTE på erfarenheter, utbildningar eller körkort som sökanden saknar.',
     '- Returnera ENDAST själva brevet utan rubriker, markdown eller extra kommentarer.'
-  ].join('\n');
+  ]
+    .filter((line) => line !== undefined)
+    .join('\n');
 
   try {
-    const { text, model } = await callGemini(prompt, {
+    let { text, model } = await callGemini(prompt, {
       apiKey: profile.apiKey,
       expectJson: false
     });
-    return { text, tailored: true, model, error: '' };
+    let cliches = detectCoverLetterCliches(text);
+    // Automatic 1-pass de-cliché polish only if 2+ clichés slipped through
+    if (cliches.length >= 2) {
+      const polishPrompt = [
+        'Skriv om följande svenska personliga brev så det låter mer jordnära, konkret och mänskligt.',
+        `Ta bort dessa klyschor helt: ${cliches.map((c) => `"${c}"`).join(', ')}.`,
+        'Behåll alla fakta och längden (~180–230 ord). Returnera ENDAST brevet.',
+        '',
+        text
+      ].join('\n');
+      const polished = await callGemini(polishPrompt, {
+        apiKey: profile.apiKey,
+        expectJson: false
+      }).catch(() => null);
+      if (polished?.text) {
+        text = polished.text;
+        cliches = detectCoverLetterCliches(text);
+      }
+    }
+    return { text, tailored: true, model, clichesDetected: cliches, error: '' };
   } catch (err) {
     return {
       text: profile.letter || '',
       tailored: false,
       model: null,
+      clichesDetected: [],
       error: err.message
     };
   }

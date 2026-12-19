@@ -1,5 +1,5 @@
-// PlatsSök AI Desktop v4.5 — Electron Main Process
-import { app, BrowserWindow, ipcMain, dialog, shell, safeStorage, Notification } from 'electron';
+// PlatsSök AI Desktop v4.6 — Electron Main Process
+import { app, BrowserWindow, ipcMain, dialog, shell, safeStorage, Notification, Tray, Menu, nativeImage } from 'electron';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,6 +9,7 @@ import { DesktopStorage, DEFAULT_REGION_ID } from './storage.js';
 import { searchJobs, fetchOccupationFields, deduplicateJobs } from './jobtech-service.js';
 import { isJobRealisticForProfile } from './cv-filter.js';
 import { geocodeSwedishLocation } from './geocoder.js';
+import { enrichJobsWithCommute, fetchResRobotTransitTrip } from './commute-service.js';
 import { createApplicationEmlBuffer, buildGmailComposeUrl } from './eml-generator.js';
 import {
   testGeminiConnection,
@@ -43,6 +44,69 @@ let storage = null;
 let autoEngine = null;
 let appUpdater = null;
 let issueReporter = null;
+let tray = null;
+let isQuitting = false;
+
+function hasDriversLicense(profile) {
+  const lic = String(profile?.license || '').toLowerCase();
+  return lic.includes('körkort') && !lic.includes('inget');
+}
+
+function showAndFocusWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function syncSystemTrayAndLoginItem(settings) {
+  const wantTray = Boolean(settings?.minimizeToTray);
+  if (wantTray && !tray) {
+    try {
+      const icoPath = path.join(ROOT_DIR, 'assets', 'icon.ico');
+      const pngPath = path.join(ROOT_DIR, 'assets', 'icon.png');
+      const chosen = fs.existsSync(icoPath) ? icoPath : pngPath;
+      const img = nativeImage.createFromPath(chosen).resize({ width: 16, height: 16 });
+      tray = new Tray(img);
+      tray.setToolTip('PlatsSök AI — Jobb-radar aktiv i bakgrunden');
+      tray.on('click', showAndFocusWindow);
+      tray.on('double-click', showAndFocusWindow);
+      tray.setContextMenu(
+        Menu.buildFromTemplate([
+          { label: 'Öppna PlatsSök AI', click: showAndFocusWindow },
+          {
+            label: 'Skanna Jobb-radar nu',
+            click: () => {
+              if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.webContents.send('tray:scan-radar');
+              }
+            }
+          },
+          { type: 'separator' },
+          {
+            label: 'Avsluta PlatsSök AI',
+            click: () => {
+              isQuitting = true;
+              app.quit();
+            }
+          }
+        ])
+      );
+    } catch {
+      tray = null;
+    }
+  } else if (!wantTray && tray) {
+    tray.destroy();
+    tray = null;
+  }
+
+  // Only configure Windows autostart when running as the packaged desktop app
+  if (app.isPackaged && typeof app.setLoginItemSettings === 'function') {
+    try {
+      app.setLoginItemSettings({ openAtLogin: Boolean(settings?.startAtLogin) });
+    } catch {}
+  }
+}
 
 // Ensure dev mode and packaged Windows installer always share the exact same %APPDATA%\PlatsSök AI folder
 app.setName('PlatsSök AI');
@@ -108,6 +172,14 @@ function createWindow() {
   };
   mainWindow.on('resize', persistBounds);
   mainWindow.on('move', persistBounds);
+
+  // Minimize cleanly to System Tray when enabled so 24h Jobb-radar keeps running quietly
+  mainWindow.on('close', (e) => {
+    if (!isQuitting && storage?.loadSettings()?.minimizeToTray) {
+      e.preventDefault();
+      mainWindow.hide();
+    }
+  });
 
   // Open any external links in the user's real browser, never inside the desktop app window
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -200,7 +272,9 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('storage:save-settings', (_event, settings) => {
-    return storage.saveSettings(settings);
+    const saved = storage.saveSettings(settings);
+    syncSystemTrayAndLoginItem(saved);
+    return saved;
   });
 
   ipcMain.handle('storage:delete-applied', (_event, jobId) => {
@@ -422,21 +496,47 @@ function registerIpcHandlers() {
     const hiddenOutCount = hits.length - visibleHits.length;
 
     const realisticOnly = opts.realisticOnly !== false;
-    const filtered = realisticOnly
+    const realistic = realisticOnly
       ? visibleHits.filter((j) => isJobRealisticForProfile(j, profile))
       : visibleHits;
+
+    await enrichJobsWithCommute(realistic, homeCoords, { hasLicense: hasDriversLicense(profile) });
+
+    const maxCommuteMin = Number(opts.maxCommuteMin) || 0;
+    let filtered = realistic;
+    let commuteOutCount = 0;
+    if (maxCommuteMin > 0 && homeCoords) {
+      filtered = realistic.filter((j) => {
+        if (j.remote_work) return true;
+        if (!j._commute || typeof j._commute.primaryMin !== 'number') return true;
+        return j._commute.primaryMin <= maxCommuteMin;
+      });
+      commuteOutCount = realistic.length - filtered.length;
+    }
 
     return {
       jobs: filtered,
       rawCount: hits.length,
       rawFetchedCount: rawFetchedCount ?? hits.length,
       hiddenOutCount,
-      filteredOutCount: visibleHits.length - filtered.length,
+      filteredOutCount: visibleHits.length - realistic.length,
+      commuteOutCount,
       totalAds,
       totalVacancies,
       homeCoords,
       radiusWarning
     };
+  });
+
+  ipcMain.handle('commute:resrobot-trip', async (_event, { destLat, destLon } = {}) => {
+    const profile = storage.loadProfile();
+    const settings = storage.loadSettings();
+    const homeCoords = await ensureHomeCoords(profile, settings);
+    return fetchResRobotTransitTrip(
+      homeCoords,
+      { lat: Number(destLat), lon: Number(destLon) },
+      profile.trafiklabApiKey
+    );
   });
 
   ipcMain.handle('jobs:score-batch', async (_event, jobs = []) => {
@@ -504,6 +604,8 @@ function registerIpcHandlers() {
       })
       .slice(0, 50);
 
+    await enrichJobsWithCommute(annotated, homeCoords, { hasLicense: hasDriversLicense(profile) });
+
     let aiModel = null;
     if (scoreWithAi && cleanApiKey(profile.apiKey) && annotated.length > 0) {
       const toScore = annotated.slice(0, 15);
@@ -552,7 +654,8 @@ function registerIpcHandlers() {
 
   ipcMain.handle('gemini:tailor-letter', async (_event, job) => {
     const profile = storage.loadProfile();
-    return generateTailoredCoverLetter(job, profile);
+    const recentApplied = storage.loadAppliedJobs();
+    return generateTailoredCoverLetter(job, profile, recentApplied);
   });
 
   ipcMain.handle('gemini:rank-jobs', async (_event, { q = '', region = '', radiusKm = 0, published = 'all' } = {}) => {
@@ -575,6 +678,7 @@ function registerIpcHandlers() {
     if (!realistic.length) {
       return { matches: [], model: getCachedModel(), scanned: 0 };
     }
+    await enrichJobsWithCommute(realistic, homeCoords, { hasLicense: hasDriversLicense(profile) });
     const { ranked, model } = await rankJobsWithAI(realistic, profile);
     const matches = ranked
       .map((r) => {
@@ -619,10 +723,31 @@ function registerIpcHandlers() {
     return { stopped };
   });
 
+  ipcMain.handle('bot:session-status', () => {
+    return autoEngine.getSessionStatus();
+  });
+
+  ipcMain.handle('bot:open-login-session', async (_event, { url, label } = {}) => {
+    const res = await autoEngine.openLoginSession({ url, label });
+    if (res.savedAt) {
+      storage.saveSettings({ atsSessionsSavedAt: res.savedAt });
+    }
+    return res;
+  });
+
+  ipcMain.handle('bot:clear-sessions', () => {
+    const res = autoEngine.clearSavedSessions();
+    storage.saveSettings({ atsSessionsSavedAt: null });
+    return res;
+  });
+
   // Auto-Updater (GitHub Releases)
   ipcMain.handle('updater:state', () => appUpdater.getState());
   ipcMain.handle('updater:check', () => appUpdater.checkForUpdates({ manual: true }));
-  ipcMain.handle('updater:install', () => appUpdater.quitAndInstall());
+  ipcMain.handle('updater:install', () => {
+    isQuitting = true;
+    return appUpdater.quitAndInstall();
+  });
 
   // Diagnostic Issue Forwarding (Antigravity Inbox)
   ipcMain.handle('issues:status', () => {
@@ -851,9 +976,14 @@ function registerIpcHandlers() {
 }
 
 app.on('second-instance', () => {
-  if (mainWindow) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
+  showAndFocusWindow();
+});
+
+app.on('before-quit', () => {
+  isQuitting = true;
+  if (tray) {
+    tray.destroy();
+    tray = null;
   }
 });
 
@@ -879,6 +1009,7 @@ app.whenReady().then(() => {
   });
   registerIpcHandlers();
   createWindow();
+  syncSystemTrayAndLoginItem(initSettings);
   appUpdater.startPeriodicChecks();
 
   app.on('activate', () => {

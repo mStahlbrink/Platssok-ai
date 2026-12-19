@@ -3,14 +3,21 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import http from 'node:http';
 import { createFormattedPdfBuffer, wrapTextToLines } from '../src/main/pdf-generator.js';
 import { isJobRealisticForProfile } from '../src/main/cv-filter.js';
 import { buildJobSearchParams, deduplicateJobs, classifyApplicationMethod } from '../src/main/jobtech-service.js';
 import { haversineKm } from '../src/main/geocoder.js';
+import { estimateTransitMinutes, fallbackCommuteFromCrowFlies } from '../src/main/commute-service.js';
 import { createApplicationEmlBuffer, buildGmailComposeUrl } from '../src/main/eml-generator.js';
-import { parseGeminiJson, normalizeAiFormAnswers } from '../src/main/gemini-service.js';
+import {
+  parseGeminiJson,
+  normalizeAiFormAnswers,
+  detectCoverLetterCliches,
+  extractRecentOpenings
+} from '../src/main/gemini-service.js';
 import {
   AutoApplyEngine,
   decideBooleanAnswer,
@@ -705,6 +712,207 @@ test('AutoApplyEngine navigates a 3-step ATS wizard (Nästa -> Fortsätt -> Skic
       customQA: []
     });
     assert.equal(res.confirmed, true, `Expected 3-step wizard confirmation, got: ${res.error} | steps: ${(res.steps || []).join(' -> ')}`);
+    assert.equal(res.submitted, true);
+  } finally {
+    server.close();
+  }
+});
+
+test('Public repository privacy guard blocks real API keys, PII, and local user paths across all source and test files', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const filesToScan = [];
+  const walk = (dir) => {
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (['node_modules', 'release', 'issue-reports', '.git', 'legacy'].includes(entry.name)) continue;
+        walk(full);
+      } else if (/\.(js|cjs|mjs|json|html|css|yml|yaml|md)$/i.test(entry.name)) {
+        filesToScan.push(full);
+      }
+    }
+  };
+  walk(path.join(repoRoot, 'src'));
+  walk(path.join(repoRoot, 'tests'));
+  walk(path.join(repoRoot, '.github'));
+  filesToScan.push(path.join(repoRoot, 'package.json'));
+
+  const violations = [];
+  const allowedKeys = new Set(['AIzaSyA12345678901234567890']);
+  const allowedPnr = new Set(['19990101-1234']);
+
+  for (const filePath of filesToScan) {
+    if (!fs.existsSync(filePath)) continue;
+    const rel = path.relative(repoRoot, filePath);
+    const content = fs.readFileSync(filePath, 'utf8');
+
+    for (const m of content.matchAll(/\b(?:AIza[0-9A-Za-z_-]{15,}|AQ\.[0-9A-Za-z._-]{15,})\b/g)) {
+      if (!allowedKeys.has(m[0])) violations.push(`${rel}: real API key match`);
+    }
+    if (/(?:C:\\Users\\|\/Users\/[A-Za-z0-9._-]+|\/home\/[A-Za-z0-9._-]+)/i.test(content)) {
+      // Allow only this guard test's own regex literal
+      if (rel !== path.join('tests', 'core.test.mjs')) {
+        violations.push(`${rel}: local user filesystem path`);
+      }
+    }
+    for (const m of content.matchAll(/\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g)) {
+      const domain = m[1].toLowerCase();
+      if (!domain.endsWith('example.com') && !domain.endsWith('example.se') && !domain.endsWith('users.noreply.github.com')) {
+        violations.push(`${rel}: non-placeholder email (${m[0]})`);
+      }
+    }
+    for (const m of content.matchAll(/\b(?:19|20)\d{6}[-+]\d{4}\b/g)) {
+      if (!allowedPnr.has(m[0])) violations.push(`${rel}: personnummer pattern (${m[0]})`);
+    }
+    for (const m of content.matchAll(/(?:\+46|0)\s*7\d[\s-]?\d{3}[\s-]?\d{2}[\s-]?\d{2}/g)) {
+      const digits = m[0].replace(/\D/g, '');
+      if (digits !== '0701234567' && digits !== '46701234567') {
+        violations.push(`${rel}: non-placeholder Swedish mobile (${m[0]})`);
+      }
+    }
+  }
+
+  const gitignore = fs.readFileSync(path.join(repoRoot, '.gitignore'), 'utf8');
+  assert.ok(gitignore.includes('issue-reports/'), '.gitignore must ignore issue-reports/');
+  assert.ok(gitignore.includes('local-profile-seed.json'), '.gitignore must ignore local-profile-seed.json');
+
+  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+  assert.ok((pkg.build?.files || []).includes('!issue-reports/**'), 'package.json build must exclude issue-reports');
+  assert.deepEqual(violations, [], `Privacy violations detected:\n${violations.join('\n')}`);
+});
+
+test('Commute estimator and anti-cliché / variation cover letter helpers work accurately', () => {
+  const transitShort = estimateTransitMinutes(6, 2.2);
+  assert.ok(transitShort >= 10 && transitShort <= 20, `Short urban transit should be realistic, got ${transitShort}`);
+  const transitRegional = estimateTransitMinutes(30, 35);
+  assert.ok(transitRegional >= 50 && transitRegional <= 65, `Regional bus transit should include stops/buffer, got ${transitRegional}`);
+
+  const fb = fallbackCommuteFromCrowFlies(25);
+  assert.ok(fb.driveMin > 15 && fb.transitMin > fb.driveMin && fb.roadKm >= 25);
+
+  const badLetter = 'Hej! Med stort intresse läste jag er annons. Jag brinner för service och älskar att vara spindeln i nätet.';
+  const found = detectCoverLetterCliches(badLetter);
+  assert.ok(found.includes('med stort intresse läste jag'));
+  assert.ok(found.includes('brinner för'));
+  assert.ok(found.includes('spindeln i nätet'));
+
+  const cleanLetter = 'Hej! Jag söker jobbet som butiksmedarbetare hos er i Linköping eftersom jag trivs med högt tempo i kassan och tydlig kundkontakt.';
+  assert.deepEqual(detectCoverLetterCliches(cleanLetter), []);
+
+  const openings = extractRecentOpenings(
+    [
+      { employer: 'PostNord AB', coverLetter: 'Hej!\n\nLagerarbete och tydliga rutiner i ett aktivt team passar mig bra.' },
+      { employer: 'First Camp Kolmården AB', coverLetter: 'Hej!\n\nAtt välkomna gäster i receptionen är något jag verkligen gillar. Här är mer text.' }
+    ],
+    'First Camp Sverige AB'
+  );
+  assert.equal(openings.length, 2);
+  assert.ok(openings[0].includes('välkomna gäster'), 'Same-chain employer opening should be prioritized first');
+});
+
+test('AutoApplyEngine solves modern ARIA / React-Select custom role="combobox" dropdowns via rules and Hybrid AI', async (t) => {
+  if (!detectBrowserEngine().available) {
+    t.skip('No local Chromium/Edge/Chrome available in this environment');
+    return;
+  }
+
+  const ariaHtml = `<!DOCTYPE html>
+  <html lang="sv"><head><style>.listbox { display: none; border: 1px solid #999; } .listbox.open { display: block; }</style></head><body>
+    <form id="aria-form" novalidate>
+      <input type="text" name="first_name" placeholder="Förnamn" />
+      <input type="text" name="last_name" placeholder="Efternamn" />
+      <input type="email" name="email" placeholder="E-post" />
+
+      <div class="field">
+        <label id="lbl-exp">Erfarenhet av sälj och service *</label>
+        <button type="button" id="cb-exp" role="combobox" aria-labelledby="lbl-exp" aria-haspopup="listbox" aria-expanded="false" aria-required="true">Välj...</button>
+        <ul id="lb-exp" role="listbox" class="listbox">
+          <li role="option" data-val="none">1-Ingen erfarenhet</li>
+          <li role="option" data-val="lt1">2-Mindre än 1 år</li>
+          <li role="option" data-val="gt1">3-Längre än 1 år</li>
+        </ul>
+      </div>
+
+      <div class="field">
+        <label id="lbl-shift">Vilket skift föredrar du? *</label>
+        <button type="button" id="cb-shift" role="combobox" aria-labelledby="lbl-shift" aria-haspopup="listbox" aria-expanded="false" aria-required="true">Select one</button>
+        <ul id="lb-shift" role="listbox" class="listbox">
+          <li role="option" data-val="night">Endast natt</li>
+          <li role="option" data-val="flex">Flexibel (dag/kväll/helg)</li>
+        </ul>
+      </div>
+
+      <textarea name="cover_letter" placeholder="Personligt brev"></textarea>
+      <label><input type="checkbox" id="gdpr" required /> Jag godkänner integritetspolicy *</label>
+      <button type="submit">Skicka ansökan</button>
+    </form>
+    <div id="out"></div>
+    <script>
+      const values = { exp: '', shift: '' };
+      function wireCombo(btnId, lbId, key) {
+        const btn = document.getElementById(btnId);
+        const lb = document.getElementById(lbId);
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('.listbox').forEach((x) => { if (x !== lb) x.classList.remove('open'); });
+          lb.classList.toggle('open');
+        });
+        lb.querySelectorAll('[role="option"]').forEach((opt) => {
+          opt.addEventListener('click', () => {
+            values[key] = opt.dataset.val;
+            btn.textContent = opt.textContent;
+            lb.classList.remove('open');
+          });
+        });
+      }
+      wireCombo('cb-exp', 'lb-exp', 'exp');
+      wireCombo('cb-shift', 'lb-shift', 'shift');
+      document.getElementById('aria-form').addEventListener('submit', (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        const ok = fd.get('first_name') === 'Anna'
+          && fd.get('email') === 'anna@example.com'
+          && values.exp === 'gt1'
+          && values.shift === 'flex'
+          && document.getElementById('gdpr').checked;
+        document.getElementById('out').innerText = ok ? 'Tack för din ansökan!' : 'Valideringsfel';
+      });
+    </script>
+  </body></html>`;
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(ariaHtml);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const engine = new AutoApplyEngine(null);
+
+  try {
+    const res = await engine.run({
+      url: `http://127.0.0.1:${port}/`,
+      firstName: 'Anna',
+      lastName: 'Lindqvist',
+      fullName: 'Anna Lindqvist',
+      applicantEmail: 'anna@example.com',
+      phone: '070-123 45 67',
+      coverLetter: 'Hej! Jag söker tjänsten.',
+      autoSubmit: true,
+      headless: true,
+      facts: { license: 'Inget körkort', forklift: 'Inget truckkort', workPermit: 'Ja' },
+      axfoodQuestionnaire: { salesAndServiceExperience: '3-Längre än 1 år' },
+      customQA: [],
+      solveQuestionsWithAI: async (questions) => {
+        const answers = new Map();
+        for (const q of questions) {
+          if (q.question.includes('skift')) {
+            answers.set(q.id, { id: q.id, status: 'answered', selectedOptionIndices: [1], textValue: '' });
+          }
+        }
+        return { answers, model: 'mock-gemini', error: '' };
+      }
+    });
+    assert.equal(res.confirmed, true, `Expected ARIA combobox submit confirmation, got: ${res.error} | steps: ${(res.steps || []).join(' -> ')}`);
     assert.equal(res.submitted, true);
   } finally {
     server.close();

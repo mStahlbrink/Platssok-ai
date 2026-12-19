@@ -122,6 +122,19 @@ function getJobDesc(job) {
   return job?.description?.text || job?.description?.text_formatted || '';
 }
 
+function formatCommuteBadge(job, { compact = true } = {}) {
+  const c = job?._commute;
+  if (!c || typeof c.primaryMin !== 'number') return '';
+  const isCar = c.mode === 'car';
+  const icoName = isCar ? 'car' : 'bus';
+  const prefix = isCar ? '' : '~';
+  const label = `${prefix}${c.primaryMin} min`;
+  const title = `Bil: ${c.driveMin} min (${c.roadKm} km väg) • Kollektivtrafik: ~${c.transitMin} min`;
+  const cls = c.primaryMin <= 30 ? 'badge-success' : c.primaryMin <= 55 ? 'badge-accent' : 'badge-warn';
+  const style = compact ? 'padding:1px 6px;font-size:10px;' : '';
+  return `<span class="badge ${cls}" style="${style}" title="${escapeHtml(title)}">${icon(icoName, compact ? 10 : 12)} ${escapeHtml(label)}</span>`;
+}
+
 async function copyToClipboard(text) {
   try {
     await navigator.clipboard.writeText(text);
@@ -170,6 +183,7 @@ function switchView(view) {
     loadSettingsForm();
     refreshEngineStatus();
     refreshIssueInboxStatus();
+    refreshAtsSessionStatus();
   }
 }
 
@@ -485,6 +499,7 @@ function renderSavedPresets() {
       state.selectedCategories = Array.isArray(preset.categories) ? [...preset.categories] : [];
       state.searchRadiusKm = Number(preset.radiusKm) || 0;
       if ($('search-radius')) $('search-radius').value = String(state.searchRadiusKm);
+      if ($('search-commute')) $('search-commute').value = String(Number(preset.maxCommuteMin) || 0);
       if ($('search-published')) $('search-published').value = preset.published || 'all';
       if ($('search-remote')) $('search-remote').checked = !!preset.remote;
       if ($('search-realistic')) $('search-realistic').checked = preset.realisticOnly !== false;
@@ -605,6 +620,7 @@ async function runJobSearch({ append = false } = {}) {
     const remote = $('search-remote')?.checked || false;
     const realisticOnly = $('search-realistic')?.checked ?? true;
     const radiusKm = Number($('search-radius')?.value || 0) || 0;
+    const maxCommuteMin = Number($('search-commute')?.value || 0) || 0;
     state.searchRadiusKm = radiusKm;
 
     const res = await api.searchJobs({
@@ -612,6 +628,7 @@ async function runJobSearch({ append = false } = {}) {
       regions: state.selectedRegions,
       categories: state.selectedCategories,
       radiusKm,
+      maxCommuteMin,
       published,
       remote,
       realisticOnly,
@@ -714,6 +731,7 @@ function renderJobList() {
         typeof job._distanceKm === 'number'
           ? `<span class="badge badge-accent" style="padding:1px 6px;font-size:10px;">${job._distanceKm} km</span>`
           : '';
+      const commuteBadge = formatCommuteBadge(job, { compact: true });
 
       return `<div class="job-card ${isSelected ? 'selected' : ''}" data-job-id="${escapeHtml(job.id)}">
         <div class="job-card-top">
@@ -729,7 +747,7 @@ function renderJobList() {
         <p class="job-card-employer">${escapeHtml(employer)}</p>
         <div class="job-card-meta">
           <span>${icon('mapPin', 12)} ${escapeHtml(city)}</span>
-          ${distBadge}
+          ${commuteBadge || distBadge}
           <span>${icon('calendar', 12)} ${escapeHtml(pub)}</span>
           ${isEmailOnly ? `<span class="badge badge-neutral" style="padding:1px 6px;font-size:10px;">E-post</span>` : ''}
         </div>
@@ -781,6 +799,13 @@ function selectJob(jobId) {
         <div class="detail-pills">
           <span class="badge badge-neutral">${icon('mapPin', 12)} ${escapeHtml(city)}</span>
           ${typeof job._distanceKm === 'number' ? `<span class="badge badge-accent">${icon('navigation', 11)} ${job._distanceKm} km bort</span>` : ''}
+          ${formatCommuteBadge(job, { compact: false })}
+          <span id="detail-resrobot-pill"></span>
+          ${
+            state.profile?.trafiklabApiKey && Array.isArray(job.workplace_address?.coordinates)
+              ? `<button type="button" id="detail-resrobot-btn" class="btn btn-ghost btn-xs" style="padding:2px 7px;font-size:11px;">${icon('bus', 11)} Exakt buss/tågtid</button>`
+              : ''
+          }
           <span class="badge badge-neutral">${icon('calendar', 12)} Publicerad ${escapeHtml(formatDateSv(job.publication_date))}</span>
           ${job.application_deadline ? `<span class="badge badge-warn">${icon('clock', 12)} Sista dag ${escapeHtml(formatDateSv(job.application_deadline))}</span>` : ''}
           ${empType ? `<span class="badge badge-neutral">${escapeHtml(empType)}</span>` : ''}
@@ -832,6 +857,25 @@ function selectJob(jobId) {
 
   $('detail-apply-ai-btn')?.addEventListener('click', () => openAiModal(job, false));
   $('detail-open-ext-btn')?.addEventListener('click', () => api.openExternal(applyUrl));
+  $('detail-resrobot-btn')?.addEventListener('click', async () => {
+    const btn = $('detail-resrobot-btn');
+    const pill = $('detail-resrobot-pill');
+    const coords = job.workplace_address?.coordinates;
+    if (!Array.isArray(coords) || coords.length < 2) return;
+    if (btn) btn.disabled = true;
+    try {
+      const trip = await api.fetchResRobotTrip({ destLon: coords[0], destLat: coords[1] });
+      if (trip.ok && pill) {
+        const lineStr = trip.lines?.length ? ` • ${trip.lines.slice(0, 2).join(' → ')}` : '';
+        pill.innerHTML = `<span class="badge badge-success">${icon('bus', 11)} Live: ${trip.mins} min (${trip.changes} byte${trip.changes === 1 ? '' : 'n'}${escapeHtml(lineStr)})</span>`;
+        btn?.remove();
+      } else {
+        showToast(trip.error || 'Ingen förbindelse hittades.', 'warn');
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
   $('detail-eml-btn')?.addEventListener('click', async () => {
     const res = await api.openEmailDraft({ job, coverLetter: state.profile.letter || '' });
     if (res.appliedJobs) {
@@ -911,6 +955,7 @@ function renderRadarResults() {
             <div>
               <div class="row" style="gap: 6px; margin-bottom: 4px;">
                 ${job._isNewRadar ? '<span class="badge badge-success" style="font-size:10px;">NYTT</span>' : ''}
+                ${formatCommuteBadge(job, { compact: true })}
                 ${typeof job._distanceKm === 'number' ? `<span class="badge badge-accent" style="font-size:10px;">${job._distanceKm} km</span>` : ''}
                 ${job._radarSource ? `<span class="badge badge-neutral" style="font-size:10px;">${escapeHtml(job._radarSource)}</span>` : ''}
                 ${isEmailOnly ? '<span class="badge badge-neutral" style="font-size:10px;">E-post</span>' : ''}
@@ -1044,8 +1089,9 @@ async function runJobAgent() {
             <div class="row-between" style="align-items: flex-start; flex-wrap: nowrap;">
               <div>
                 <h3 style="margin: 0; font-size: 14.5px; font-weight: 700;">${escapeHtml(job.headline)}</h3>
-                <div style="font-size: 12px; font-weight: 600; color: var(--accent-text); margin-top: 3px;">
-                  ${escapeHtml(job.employer?.name || '')} • ${escapeHtml(job.workplace_address?.municipality || '')}
+                <div style="font-size: 12px; font-weight: 600; color: var(--accent-text); margin-top: 3px; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                  <span>${escapeHtml(job.employer?.name || '')} • ${escapeHtml(job.workplace_address?.municipality || '')}</span>
+                  ${formatCommuteBadge(job, { compact: true })}
                 </div>
               </div>
               <div class="score-ring">${escapeHtml(score)}%</div>
@@ -1664,6 +1710,7 @@ function loadSettingsForm() {
   setVal('prof-tone', p.tone);
   setVal('prof-lang', p.lang);
   setVal('prof-apikey', p.apiKey);
+  setVal('prof-trafiklab-key', p.trafiklabApiKey);
   setVal('prof-cv-summary', p.cvSummary);
   setVal('prof-letter', p.letter);
   setVal('prof-notes', p.notes);
@@ -1696,6 +1743,8 @@ function loadSettingsForm() {
   setChk('admin-auto-submit-toggle', s.autoSubmit !== false);
   setChk('admin-show-browser-toggle', !!s.showBrowser);
   setChk('admin-auto-report-toggle', s.autoReportIssues !== false);
+  setChk('admin-tray-toggle', !!s.minimizeToTray);
+  setChk('admin-autostart-toggle', !!s.startAtLogin);
 
   const ac = s.autoConfig || {};
   setVal('auto-q', ac.q || '');
@@ -1748,6 +1797,22 @@ function renderBlacklistSettings() {
   });
 }
 
+async function refreshAtsSessionStatus() {
+  const badge = $('ats-session-badge');
+  if (!badge) return;
+  try {
+    const st = await api.getAtsSessionStatus();
+    if (st?.exists) {
+      const ts = st.updatedAt ? formatDateSv(st.updatedAt) : '';
+      badge.className = 'badge badge-success';
+      badge.textContent = ts ? `Session sparad (${ts})` : 'Session sparad';
+    } else {
+      badge.className = 'badge badge-neutral';
+      badge.textContent = 'Ingen session';
+    }
+  } catch {}
+}
+
 async function saveProfileAndSettings(silent = false) {
   const getVal = (id, fallback = '') => $(id)?.value ?? fallback;
   const getChkYN = (id) => ($(id)?.checked ? 'Ja' : 'Nej');
@@ -1764,6 +1829,7 @@ async function saveProfileAndSettings(silent = false) {
     tone: getVal('prof-tone'),
     lang: getVal('prof-lang'),
     apiKey: getVal('prof-apikey').replace(/[\r\n\s"']/g, '').trim(),
+    trafiklabApiKey: getVal('prof-trafiklab-key').replace(/[\r\n\s"']/g, '').trim(),
     cvSummary: getVal('prof-cv-summary'),
     letter: getVal('prof-letter'),
     notes: getVal('prof-notes'),
@@ -1798,7 +1864,9 @@ async function saveProfileAndSettings(silent = false) {
   state.settings = await api.saveSettings({
     autoSubmit: $('admin-auto-submit-toggle')?.checked ?? true,
     showBrowser: $('admin-show-browser-toggle')?.checked ?? false,
-    autoReportIssues: $('admin-auto-report-toggle')?.checked ?? true
+    autoReportIssues: $('admin-auto-report-toggle')?.checked ?? true,
+    minimizeToTray: $('admin-tray-toggle')?.checked ?? false,
+    startAtLogin: $('admin-autostart-toggle')?.checked ?? false
   });
 
   updateCvStatusUI();
@@ -2084,6 +2152,7 @@ function bindEvents() {
     runJobSearch();
   });
   $('search-published')?.addEventListener('change', () => runJobSearch());
+  $('search-commute')?.addEventListener('change', () => runJobSearch());
   $('search-realistic')?.addEventListener('change', () => runJobSearch());
   $('search-remote')?.addEventListener('change', () => runJobSearch());
   $('search-reset-btn')?.addEventListener('click', () => {
@@ -2092,6 +2161,7 @@ function bindEvents() {
     state.selectedCategories = [];
     state.searchRadiusKm = 0;
     if ($('search-radius')) $('search-radius').value = '0';
+    if ($('search-commute')) $('search-commute').value = '0';
     if ($('search-published')) $('search-published').value = 'all';
     if ($('search-realistic')) $('search-realistic').checked = true;
     if ($('search-remote')) $('search-remote').checked = false;
@@ -2129,6 +2199,7 @@ function bindEvents() {
       regions: [...state.selectedRegions],
       categories: [...state.selectedCategories],
       radiusKm: state.searchRadiusKm,
+      maxCommuteMin: Number($('search-commute')?.value || 0) || 0,
       published: $('search-published')?.value || 'all',
       remote: $('search-remote')?.checked || false,
       realisticOnly: $('search-realistic')?.checked ?? true
@@ -2348,6 +2419,47 @@ function bindEvents() {
   $('admin-auto-submit-toggle')?.addEventListener('change', () => saveProfileAndSettings(true));
   $('admin-show-browser-toggle')?.addEventListener('change', () => saveProfileAndSettings(true));
   $('admin-auto-report-toggle')?.addEventListener('change', () => saveProfileAndSettings(true));
+  $('admin-tray-toggle')?.addEventListener('change', async () => {
+    await saveProfileAndSettings(true);
+    const on = $('admin-tray-toggle')?.checked;
+    showToast(
+      on
+        ? 'System Tray aktiverad — kryssar du fönstret fortsätter Jobb-radarn bevaka i bakgrunden!'
+        : 'System Tray avstängd — fönstret avslutar appen som vanligt.',
+      'info'
+    );
+  });
+  $('admin-autostart-toggle')?.addEventListener('change', () => saveProfileAndSettings(true));
+
+  // One-click Saved ATS Login Sessions
+  document.querySelectorAll('[data-ats-login]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (!state.engineReady) return showToast('Webbläsarmotorn är inte redo.', 'error');
+      const url = btn.dataset.atsLogin;
+      const label = btn.dataset.atsLabel || 'ATS-portal';
+      btn.disabled = true;
+      showToast(`Öppnar ${label} — logga in och stäng fönstret så sparas din session automatiskt.`, 'info');
+      try {
+        const res = await api.openAtsLoginSession({ url, label });
+        await refreshAtsSessionStatus();
+        showToast(
+          res.ok ? `Session sparad för ${label}!` : res.error || 'Kunde inte öppna inloggningsfönster.',
+          res.ok ? 'success' : 'warn'
+        );
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+  $('ats-clear-sessions-btn')?.addEventListener('click', async () => {
+    await api.clearAtsSessions();
+    await refreshAtsSessionStatus();
+    showToast('Alla sparade ATS-sessioner rensades.', 'info');
+  });
+
+  api.onTrayScanRadar(() => {
+    runRadarScan({ silent: false, notifyOnNew: true });
+  });
   $('open-issue-inbox-btn')?.addEventListener('click', () => api.openIssueInboxFolder());
   $('ai-report-issue-btn')?.addEventListener('click', () => {
     if (state.modalJob?.id) handleReportIssueToAntigravity(state.modalJob.id);
@@ -2490,6 +2602,7 @@ async function init() {
   // Live background checks
   refreshEngineStatus();
   refreshIssueInboxStatus();
+  refreshAtsSessionStatus();
   verifyGeminiStatus(false);
   api.getUpdaterState().then(renderUpdaterState).catch(() => {});
   api

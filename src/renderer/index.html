@@ -165,6 +165,14 @@
                   <input type="checkbox" id="search-remote">
                   <span>Endast distansarbete</span>
                 </label>
+                <select id="search-commute" class="select" style="width: auto; padding: 4px 10px; font-size: 12px;" aria-label="Max pendlingstid" title="Filtrerar bort jobb med längre restid (använder kollektivtrafik om du saknar körkort, annars bil)">
+                  <option value="0" selected>Alla restider</option>
+                  <option value="20">Max 20 min pendling</option>
+                  <option value="30">Max 30 min pendling</option>
+                  <option value="45">Max 45 min pendling</option>
+                  <option value="60">Max 60 min pendling</option>
+                  <option value="90">Max 90 min pendling</option>
+                </select>
                 <div id="active-chips" class="chips-row"></div>
               </div>
               <div class="row" style="gap: 6px;">
@@ -765,6 +773,41 @@
                   </div>
                   <div id="blocked-employers-list" class="chips-row"></div>
                 </div>
+
+                <div class="card stack">
+                  <div class="row-between">
+                    <div>
+                      <h3 class="card-title">Sparade ATS-inloggningar (Logga in en gång)</h3>
+                      <p class="card-subtitle">Logga in manuellt en gång (även med BankID/2FA) så återanvänder boten din inloggade session automatiskt hos stora arbetsgivare.</p>
+                    </div>
+                    <span id="ats-session-badge" class="badge badge-neutral">Ingen session</span>
+                  </div>
+                  <div class="row" style="gap: 8px;">
+                    <button type="button" data-ats-login="https://www.varbi.com/se/" data-ats-label="Varbi" class="btn btn-secondary btn-sm">
+                      <span data-icon="logIn" data-size="14"></span>
+                      Varbi
+                    </button>
+                    <button type="button" data-ats-login="https://web103.reachmee.com/" data-ats-label="ReachMee" class="btn btn-secondary btn-sm">
+                      <span data-icon="logIn" data-size="14"></span>
+                      ReachMee
+                    </button>
+                    <button type="button" data-ats-login="https://jobb.ica.se/" data-ats-label="ICA" class="btn btn-secondary btn-sm">
+                      <span data-icon="logIn" data-size="14"></span>
+                      ICA
+                    </button>
+                    <button type="button" data-ats-login="https://www.coop.se/globalt-sidhuvud/jobba-hos-oss/" data-ats-label="Coop" class="btn btn-secondary btn-sm">
+                      <span data-icon="logIn" data-size="14"></span>
+                      Coop
+                    </button>
+                    <button type="button" data-ats-login="https://career.axfood.se/" data-ats-label="Axfood / Willys" class="btn btn-secondary btn-sm">
+                      <span data-icon="logIn" data-size="14"></span>
+                      Axfood / Willys
+                    </button>
+                    <button type="button" id="ats-clear-sessions-btn" class="btn btn-ghost btn-xs" style="margin-left: auto; color: var(--danger-text);">
+                      Rensa sessioner
+                    </button>
+                  </div>
+                </div>
               </div>
 
               <!-- Sub-tab 4: Engine & Backup -->
@@ -772,8 +815,8 @@
                 <div class="card stack">
                   <div class="card-header" style="margin-bottom: 0;">
                     <div>
-                      <h2 class="card-title">Inbyggd Auto-Apply Motor v4.5</h2>
-                      <p class="card-subtitle">Stöder flerstegsformulär (Varbi/ReachMee/Workday), Teamtailor, Hybrid Gemini-lösare och interaktiv handover.</p>
+                      <h2 class="card-title">Inbyggd Auto-Apply Motor v4.6</h2>
+                      <p class="card-subtitle">Stöder moderna ARIA/React-rullgardinsmenyer, flerstegsformulär (Varbi/ReachMee/Workday/Jobylon), Teamtailor, Hybrid Gemini och interaktiv handover.</p>
                     </div>
                     <span id="engine-settings-badge" class="badge badge-neutral">Kontrollerar...</span>
                   </div>
@@ -810,6 +853,22 @@
                       <input type="checkbox" id="admin-auto-report-toggle" checked>
                       <span>Skicka felrapporter (utan personuppgifter) automatiskt till Antigravity-inkorgen vid formulärfel</span>
                     </label>
+                    <label class="checkbox-label">
+                      <input type="checkbox" id="admin-tray-toggle">
+                      <span>Minimera till aktivitetsfältet (System Tray) vid stängning &amp; bevaka Jobb-radarn i bakgrunden</span>
+                    </label>
+                    <label class="checkbox-label">
+                      <input type="checkbox" id="admin-autostart-toggle">
+                      <span>Starta PlatsSök AI automatiskt med Windows</span>
+                    </label>
+                  </div>
+
+                  <div class="sub-panel stack" style="gap: 8px; margin-top: 4px;">
+                    <div>
+                      <div style="font-size: 12.5px; font-weight: 700;">Pendlingstid &amp; Kollektivtrafik</div>
+                      <div style="font-size: 11.5px; color: var(--text-secondary);">Bil- och uppskattad buss/tågtid beräknas automatiskt gratis via OSRM. Vill du även kunna hämta exakta tidtabeller (SL, Östgötatrafiken, SJ) kan du klistra in en gratis Trafiklab ResRobot-nyckel nedan:</div>
+                    </div>
+                    <input type="password" id="prof-trafiklab-key" class="input mono" placeholder="Valfri Trafiklab ResRobot API-nyckel (krypteras lokalt)">
                   </div>
                 </div>
 
