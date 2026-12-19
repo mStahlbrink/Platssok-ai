@@ -8,6 +8,8 @@ import http from 'node:http';
 import { createFormattedPdfBuffer, wrapTextToLines } from '../src/main/pdf-generator.js';
 import { isJobRealisticForProfile } from '../src/main/cv-filter.js';
 import { buildJobSearchParams, deduplicateJobs, classifyApplicationMethod } from '../src/main/jobtech-service.js';
+import { haversineKm } from '../src/main/geocoder.js';
+import { createApplicationEmlBuffer, buildGmailComposeUrl } from '../src/main/eml-generator.js';
 import { parseGeminiJson, normalizeAiFormAnswers } from '../src/main/gemini-service.js';
 import {
   AutoApplyEngine,
@@ -95,6 +97,13 @@ test('JobTech helpers build params, deduplicate jobs, and classify web vs email 
 test('Gemini JSON parser extracts JSON inside markdown code fences, prose, or trailing-comma / unquoted-key responses', () => {
   assert.deepEqual(parseGeminiJson('```json\n[{"id":"1","score":95,}]\n```'), [{ id: '1', score: 95 }]);
   assert.deepEqual(parseGeminiJson('Här är resultatet:\n{ok: true,}\nTack!'), { ok: true });
+  // Regression: string literals with ", key:" must NOT be corrupted by key-quoting repair
+  assert.deepEqual(
+    parseGeminiJson(
+      '[\n  {\n    "id": "q_0",\n    "status": "unknown",\n    "reason": "Kandidaten bor i Linköping, ort: okänd {typ: test}", // comment\n  },\n]'
+    ),
+    [{ id: 'q_0', status: 'unknown', reason: 'Kandidaten bor i Linköping, ort: okänd {typ: test}' }]
+  );
 });
 
 test('Auto-apply screening question rules handle facts, negative questions, customQA, and unknown safety', () => {
@@ -201,6 +210,7 @@ test('IssueReporter scrubs PII/secrets and filters BankID/CAPTCHA from auto-repo
   assert.equal(shouldAutoReportFailure({ status: 'failed', requiresManual: false, cancelled: false }), true);
   assert.equal(shouldAutoReportFailure({ status: 'manual', requiresManual: true, cancelled: false }), false);
   assert.equal(shouldAutoReportFailure({ status: 'failed', requiresManual: false, cancelled: true }), false);
+  assert.equal(shouldAutoReportFailure({ status: 'manual', requiresManual: false, cancelled: false, handoverCompleted: true }), false);
 
   const tmpInbox = fs.mkdtempSync(path.join(os.tmpdir(), 'platssok-inbox-'));
   try {
@@ -394,6 +404,308 @@ test('AutoApplyEngine solves First Camp multi-checkbox & age-group form via Hybr
     assert.equal(res2.statusLabel, 'Behöver dina svar');
     assert.equal(res2.unansweredQuestions.length, 1);
     assert.deepEqual(res2.unansweredQuestions[0].options, ['Ja', 'Nej']);
+  } finally {
+    server.close();
+  }
+});
+
+test('AutoApplyEngine recovers contact fields when Teamtailor CV upload/parser resets Personuppgifter (Reports 20-21-58 & 20-22-45)', async (t) => {
+  if (!detectBrowserEngine().available) {
+    t.skip('No local Chromium/Edge/Chrome available in this environment');
+    return;
+  }
+
+  // Simulates First Camp / Teamtailor form where:
+  // 1) Personuppgifter inputs are initially visible (not pointer-locked) while GDPR & cover letter unlock after Q1/Q2
+  // 2) Uploading a CV triggers an async CV parser (1200ms later) that clears first_name, last_name, email, phone
+  // 3) Submitting with empty contact fields displays "Förnamn måste anges | Efternamn måste anges | E-post måste anges | Telefon måste anges"
+  const teamtailorHtml = `<!DOCTYPE html>
+  <html lang="sv"><head><style>.locked { pointer-events: none; opacity: 0.5; }</style></head><body>
+    <form id="tt-form" novalidate>
+      <fieldset id="q_lang">
+        <legend>Kan du uttrycka dig obehindrat i tal och skrift på svenska och engelska?* Obligatoriskt</legend>
+        <label><input type="radio" name="candidate[answers_attributes][0][boolean]" value="ja"> Ja</label>
+        <label><input type="radio" name="candidate[answers_attributes][0][boolean]" value="nej"> Nej</label>
+      </fieldset>
+      <fieldset id="q_shifts">
+        <legend>Kan du arbeta oregelbundna tider, inklusive kvällar och helger?* Obligatoriskt</legend>
+        <label><input type="radio" name="candidate[answers_attributes][1][boolean]" value="ja"> Ja</label>
+        <label><input type="radio" name="candidate[answers_attributes][1][boolean]" value="nej"> Nej</label>
+      </fieldset>
+
+      <div id="personal-info">
+        <h2>Personuppgifter</h2>
+        <div>
+          <label for="first_name">Förnamn *</label>
+          <input id="first_name" type="text" name="candidate[first_name]" />
+          <div class="field-error" id="err_first" style="display:none">Förnamn måste anges</div>
+        </div>
+        <div>
+          <label for="last_name">Efternamn *</label>
+          <input id="last_name" type="text" name="candidate[last_name]" />
+          <div class="field-error" id="err_last" style="display:none">Efternamn måste anges</div>
+        </div>
+        <div>
+          <label for="email">E-post *</label>
+          <input id="email" type="email" name="candidate[email]" />
+          <div class="field-error" id="err_email" style="display:none">E-post måste anges</div>
+        </div>
+        <div>
+          <label for="phone">Telefon *</label>
+          <input id="phone" type="tel" name="candidate[phone]" placeholder="+46 70 123 45 67" />
+          <div class="field-error" id="err_phone" style="display:none">Telefon måste anges</div>
+        </div>
+        <div class="mb-24"><label for="cv_up">Ladda upp CV *</label><input type="file" id="cv_up" name="candidate[resume]" /></div>
+        <div class="mb-24"><label for="other_up">Övriga dokument</label><input type="file" id="other_up" name="candidate[files][]" /></div>
+      </div>
+
+      <div id="gated-section" class="locked">
+        <div>
+          <label for="cover_txt">Personligt brev</label>
+          <textarea id="cover_txt" name="candidate[job_applications_attributes][0][cover_letter]"></textarea>
+        </div>
+        <div class="mb-12">
+          <input type="checkbox" id="candidate_consent_given" name="candidate[consent_given]" />
+          <span>Obligatoriskt. När jag skickar in min ansökan godkänner jag Integritetspolicy.</span>
+        </div>
+        <input type="submit" value="Skicka ansökan" />
+      </div>
+    </form>
+    <div id="result"></div>
+    <script>
+      const form = document.getElementById('tt-form');
+      const gated = document.getElementById('gated-section');
+      const cvInput = document.getElementById('cv_up');
+      let parserClearsRemaining = 1;
+
+      cvInput.addEventListener('change', () => {
+        if (cvInput.files && cvInput.files.length > 0 && parserClearsRemaining > 0) {
+          parserClearsRemaining--;
+          // Async Teamtailor CV-parser reset that clears contact fields after 1.1s
+          setTimeout(() => {
+            document.getElementById('first_name').value = '';
+            document.getElementById('last_name').value = '';
+            document.getElementById('email').value = '';
+            document.getElementById('phone').value = '';
+          }, 1100);
+        }
+      });
+
+      form.addEventListener('change', () => {
+        const fd = new FormData(form);
+        if (fd.get('candidate[answers_attributes][0][boolean]') && fd.get('candidate[answers_attributes][1][boolean]')) {
+          gated.classList.remove('locked');
+        }
+      });
+
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const f = document.getElementById('first_name').value.trim();
+        const l = document.getElementById('last_name').value.trim();
+        const em = document.getElementById('email').value.trim();
+        const ph = document.getElementById('phone').value.trim();
+        const cov = document.getElementById('cover_txt').value.trim();
+        const gdpr = document.getElementById('candidate_consent_given').checked;
+
+        document.getElementById('err_first').style.display = f ? 'none' : 'block';
+        document.getElementById('err_last').style.display = l ? 'none' : 'block';
+        document.getElementById('err_email').style.display = em ? 'none' : 'block';
+        document.getElementById('err_phone').style.display = ph ? 'none' : 'block';
+
+        if (f && l && em && ph && cov && gdpr) {
+          document.getElementById('result').innerText = 'Tack för din ansökan!';
+        }
+      });
+    </script>
+  </body></html>`;
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(teamtailorHtml);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const engine = new AutoApplyEngine(null);
+
+  try {
+    const res = await engine.run({
+      url: `http://127.0.0.1:${port}/`,
+      firstName: 'Anna',
+      lastName: 'Lindqvist',
+      fullName: 'Anna Lindqvist',
+      applicantEmail: 'anna@example.com',
+      phone: '070-123 45 67',
+      coverLetter: 'Hej! Jag söker tjänsten som receptionist hos First Camp.',
+      cvPdfBase64: createFormattedPdfBuffer('CV Anna Lindqvist').toString('base64'),
+      autoSubmit: true,
+      headless: true,
+      facts: { license: 'Inget körkort', forklift: 'Inget truckkort' },
+      customQA: []
+    });
+    assert.equal(res.confirmed, true, `Expected confirmed submit despite async CV parser reset, got: ${res.error} | steps: ${(res.steps || []).join(' -> ')}`);
+    assert.equal(res.submitted, true);
+  } finally {
+    server.close();
+  }
+});
+
+test('GPS radius search params, haversine distance, and EML / Gmail draft generators work cleanly', () => {
+  // Norrköping <-> Linköping is ~40 km
+  const distKm = haversineKm(58.5877, 16.1924, 58.4108, 15.6214);
+  assert.ok(distKm >= 36 && distKm <= 42, `Expected ~39 km, got ${distKm}`);
+
+  const radiusParams = buildJobSearchParams({
+    q: 'butik',
+    regions: ['oLT3_Q9p_3nn'], // should be ignored when GPS radius is active
+    position: { lat: 58.5877, lon: 16.1924 },
+    radiusKm: 50,
+    offset: 100,
+    limit: 100
+  });
+  assert.equal(radiusParams.get('position'), '58.58770,16.19240');
+  assert.equal(radiusParams.get('position.radius'), '50');
+  assert.equal(radiusParams.get('region'), null);
+  assert.equal(radiusParams.get('offset'), '100');
+
+  const tmpPdf = path.join(os.tmpdir(), `platssok-eml-test-${Date.now()}.pdf`);
+  try {
+    fs.writeFileSync(tmpPdf, createFormattedPdfBuffer('Test CV med åäö'));
+    const eml = createApplicationEmlBuffer({
+      to: 'rekrytering@example.se',
+      from: 'anna@example.com',
+      fromName: 'Anna Lindqvist',
+      subject: 'Ansökan: Butiksmedarbetare i Östergötland',
+      bodyText: 'Hej!\n\nJag söker gärna tjänsten hos er. Hälsningar Anna (åäö).',
+      attachmentPath: tmpPdf,
+      attachmentName: 'CV_Anna_Lindqvist.pdf'
+    }).toString('utf8');
+
+    assert.ok(eml.includes('X-Unsent: 1'), 'EML must mark draft unsent for desktop mail clients');
+    assert.ok(eml.includes('To: rekrytering@example.se'));
+    assert.ok(eml.includes('Content-Type: multipart/mixed;'));
+    assert.ok(eml.includes('Content-Type: application/pdf; name="CV_Anna_Lindqvist.pdf"'));
+    assert.ok(eml.includes('Content-Disposition: attachment; filename="CV_Anna_Lindqvist.pdf"'));
+
+    const gmailUrl = buildGmailComposeUrl({
+      to: 'rekrytering@example.se',
+      subject: 'Ansökan: Butik',
+      body: 'Hej! Bifogar mitt CV.'
+    });
+    assert.ok(gmailUrl.startsWith('https://mail.google.com/mail/?'));
+    assert.ok(gmailUrl.includes('to=rekrytering%40example.se'));
+  } finally {
+    fs.rmSync(tmpPdf, { force: true });
+  }
+});
+
+test('DesktopStorage persists hidden jobs, blocked employers, search presets, and seen radar IDs', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'platssok-v45-'));
+  try {
+    const store = new DesktopStorage(tmpDir);
+    store.hideJob('ad-101');
+    store.blockEmployer('Spambolaget AB');
+
+    assert.equal(store.isJobBlockedOrHidden({ id: 'ad-101', employer: { name: 'ICA' } }), true);
+    assert.equal(store.isJobBlockedOrHidden({ id: 'ad-202', employer: { name: 'spambolaget ab' } }), true);
+    assert.equal(store.isJobBlockedOrHidden({ id: 'ad-303', employer: { name: 'ICA' } }), false);
+
+    store.unblockEmployer('Spambolaget AB');
+    assert.equal(store.isJobBlockedOrHidden({ id: 'ad-202', employer: { name: 'Spambolaget AB' } }), false);
+
+    store.saveSearchPreset({ name: 'Butik 50km', q: 'butik', radiusKm: 50, regions: [], categories: [] });
+    const s1 = store.loadSettings();
+    assert.equal(s1.savedSearches.length, 1);
+    assert.equal(s1.savedSearches[0].radiusKm, 50);
+
+    store.deleteSearchPreset(s1.savedSearches[0].id);
+    assert.equal(store.loadSettings().savedSearches.length, 0);
+
+    store.markRadarJobsSeen(['r-1', 'r-2']);
+    assert.deepEqual(store.loadSettings().seenRadarJobIds.slice(0, 2), ['r-1', 'r-2']);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('AutoApplyEngine navigates a 3-step ATS wizard (Nästa -> Fortsätt -> Skicka ansökan)', async (t) => {
+  if (!detectBrowserEngine().available) {
+    t.skip('No local Chromium/Edge/Chrome available in this environment');
+    return;
+  }
+
+  const wizardHtml = `<!DOCTYPE html>
+  <html lang="sv"><head><style>.step { display: none; } .step.active { display: block; }</style></head><body>
+    <form id="wiz" novalidate>
+      <div id="s1" class="step active">
+        <h2>Steg 1: Kontaktuppgifter</h2>
+        <input type="text" name="first_name" placeholder="Förnamn" />
+        <input type="text" name="last_name" placeholder="Efternamn" />
+        <input type="email" name="email" placeholder="E-post" />
+        <button type="button" id="next1">Nästa steg</button>
+      </div>
+      <div id="s2" class="step">
+        <h2>Steg 2: Kontrollfrågor</h2>
+        <fieldset>
+          <legend>Har du arbetstillstånd i Sverige?*</legend>
+          <label><input type="radio" name="permit" value="ja"> Ja</label>
+          <label><input type="radio" name="permit" value="nej"> Nej</label>
+        </fieldset>
+        <button type="submit" id="next2">Fortsätt</button>
+      </div>
+      <div id="s3" class="step">
+        <h2>Steg 3: Brev &amp; Skicka</h2>
+        <label for="cov">Personligt brev</label>
+        <textarea id="cov" name="cover_letter"></textarea>
+        <label><input type="checkbox" id="gdpr" required /> Jag godkänner integritetspolicyn *</label>
+        <button type="submit" id="final-submit">Skicka ansökan</button>
+      </div>
+    </form>
+    <div id="done"></div>
+    <script>
+      const show = (id) => {
+        document.querySelectorAll('.step').forEach((el) => el.classList.remove('active'));
+        document.getElementById(id).classList.add('active');
+      };
+      document.getElementById('next1').addEventListener('click', () => show('s2'));
+      document.getElementById('next2').addEventListener('click', (e) => { e.preventDefault(); show('s3'); });
+      document.getElementById('wiz').addEventListener('submit', (e) => {
+        e.preventDefault();
+        if (!document.getElementById('s3').classList.contains('active')) return;
+        const fd = new FormData(e.target);
+        const ok = fd.get('first_name') === 'Anna'
+          && fd.get('email') === 'anna@example.com'
+          && fd.get('permit') === 'ja'
+          && String(fd.get('cover_letter') || '').includes('Hej')
+          && document.getElementById('gdpr').checked;
+        document.getElementById('done').innerText = ok ? 'Tack för din ansökan!' : 'Saknar fält';
+      });
+    </script>
+  </body></html>`;
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(wizardHtml);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const engine = new AutoApplyEngine(null);
+
+  try {
+    const res = await engine.run({
+      url: `http://127.0.0.1:${port}/`,
+      firstName: 'Anna',
+      lastName: 'Lindqvist',
+      fullName: 'Anna Lindqvist',
+      applicantEmail: 'anna@example.com',
+      phone: '070-123 45 67',
+      coverLetter: 'Hej! Jag söker tjänsten via flerstegsformulär.',
+      autoSubmit: true,
+      headless: true,
+      facts: { license: 'Inget körkort', forklift: 'Inget truckkort', workPermit: 'Ja' },
+      customQA: []
+    });
+    assert.equal(res.confirmed, true, `Expected 3-step wizard confirmation, got: ${res.error} | steps: ${(res.steps || []).join(' -> ')}`);
+    assert.equal(res.submitted, true);
   } finally {
     server.close();
   }

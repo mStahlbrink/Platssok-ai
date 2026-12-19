@@ -29,13 +29,92 @@ export function getCachedModel() {
 }
 
 function repairJsonCandidate(str) {
-  return String(str || '')
-    .replace(/^\uFEFF/, '')
-    // Remove trailing commas before closing ] or }
-    .replace(/,\s*([}\]])/g, '$1')
-    // Quote simple unquoted object keys on new lines or after { / ,
-    .replace(/([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)/g, '$1"$2"$3')
-    .trim();
+  const input = String(str || '').replace(/^\uFEFF/, '');
+  // Walk character-by-character so string literals (e.g. "Linköping, ort: okänd") are preserved untouched.
+  let out = '';
+  let inString = false;
+  let stringQuote = '"';
+  let escaped = false;
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === stringQuote) {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      inString = true;
+      stringQuote = ch;
+      out += ch;
+      continue;
+    }
+
+    // Strip // line comments outside strings
+    if (ch === '/' && input[i + 1] === '/') {
+      const nl = input.indexOf('\n', i);
+      if (nl === -1) break;
+      i = nl - 1;
+      continue;
+    }
+
+    // Strip /* block comments */ outside strings
+    if (ch === '/' && input[i + 1] === '*') {
+      const end = input.indexOf('*/', i + 2);
+      if (end === -1) break;
+      i = end + 1;
+      continue;
+    }
+
+    // Quote unquoted identifier keys immediately after { or ,
+    if (ch === '{' || ch === ',') {
+      out += ch;
+      const rest = input.slice(i + 1);
+      const m = rest.match(/^(\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)/);
+      if (m) {
+        out += `${m[1]}"${m[2]}"${m[3]}`;
+        i += m[0].length;
+      }
+      continue;
+    }
+
+    out += ch;
+  }
+
+  // Remove trailing commas outside strings before ] or }
+  let cleaned = '';
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < out.length; i++) {
+    const ch = out[i];
+    if (inString) {
+      cleaned += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < out.length && /\s/.test(out[j])) j++;
+      if (out[j] === '}' || out[j] === ']') continue;
+    }
+    cleaned += ch;
+  }
+
+  return cleaned.trim();
 }
 
 export function parseGeminiJson(text) {
@@ -313,6 +392,75 @@ export async function rankJobsWithAI(jobs, profile) {
     throw new Error('Gemini returnerade inget giltigt matchningsresultat.');
   }
   return { ranked: parsed, model };
+}
+
+export async function scoreBatchJobsWithAI(jobs, profile) {
+  if (!Array.isArray(jobs) || !jobs.length) {
+    return { scores: new Map(), model: null, error: '' };
+  }
+  const key = cleanApiKey(profile.apiKey);
+  if (!key) {
+    return { scores: new Map(), model: null, error: 'Ingen Gemini API-nyckel angiven.' };
+  }
+
+  const compact = jobs.slice(0, 25).map((j) => ({
+    id: String(j.id),
+    title: j.headline || '',
+    employer: j.employer?.name || '',
+    city: j.workplace_address?.municipality || '',
+    distanceKm: typeof j._distanceKm === 'number' ? j._distanceKm : null,
+    drivingLicenseRequired: !!j.driving_license_required,
+    snippet: (j.description?.text || j.description?.text_formatted || '').slice(0, 280)
+  }));
+
+  const cvSummary = (profile.cvSummary || profile.letter || '').slice(0, 1000);
+  const prompt = [
+    'Du är en realistisk svensk jobbmatchare. Bedöm hur väl varje jobb passar sökanden på en skala 0–100.',
+    `Sökande: ${profile.age || ''} år, Bostadsort: ${profile.city || ''}, Körkort: ${profile.license || 'Inget körkort'}, Truckkort: ${profile.forklift || 'Inget truckkort'}, Sälj/service: ${profile.salesServiceExp || ''}, Dagligvaruhandel: ${profile.groceryExp || ''}, Start: ${profile.startDate || 'Omgående'}.`,
+    `CV:\n${cvSummary}`,
+    '',
+    'BETYGSREGLER:',
+    '- 80–100: Mycket bra matchning mot CV, inga saknade krav (körkort/utbildning/erfarenhet).',
+    '- 60–79: Rimlig matchning men viss osäkerhet (t.ex. önskvärd erfarenhet eller lite längre pendlingsavstånd).',
+    '- 0–59: Dålig matchning (kräver körkort/truckkort/högskoleutbildning/senior erfarenhet som saknas, eller helt fel bransch).',
+    '- Returnera en bedömning för VARJE jobb-ID i listan med kort svensk motivering (max 12 ord).',
+    '',
+    `JOBB (JSON):\n${JSON.stringify(compact)}`
+  ].join('\n');
+
+  const schema = {
+    type: 'ARRAY',
+    items: {
+      type: 'OBJECT',
+      properties: {
+        id: { type: 'STRING' },
+        score: { type: 'INTEGER' },
+        reason: { type: 'STRING' }
+      },
+      required: ['id', 'score', 'reason']
+    }
+  };
+
+  try {
+    const { text, model } = await callGemini(prompt, {
+      apiKey: key,
+      expectJson: true,
+      responseSchema: schema
+    });
+    const parsed = parseGeminiJson(text);
+    const scores = new Map();
+    for (const item of Array.isArray(parsed) ? parsed : []) {
+      if (!item || !item.id) continue;
+      const num = Math.max(0, Math.min(100, Math.round(Number(item.score) || 0)));
+      scores.set(String(item.id), {
+        score: num,
+        reason: String(item.reason || '').slice(0, 140)
+      });
+    }
+    return { scores, model, error: '' };
+  } catch (err) {
+    return { scores: new Map(), model: null, error: err.message };
+  }
 }
 
 export async function scanMissingQuestionsWithAI(ads, profile) {

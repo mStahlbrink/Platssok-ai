@@ -1,16 +1,20 @@
-// PlatsSök AI Desktop v4.0 — Electron Main Process
+// PlatsSök AI Desktop v4.5 — Electron Main Process
 import { app, BrowserWindow, ipcMain, dialog, shell, safeStorage, Notification } from 'electron';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { DesktopStorage } from './storage.js';
+import { DesktopStorage, DEFAULT_REGION_ID } from './storage.js';
 import { searchJobs, fetchOccupationFields, deduplicateJobs } from './jobtech-service.js';
 import { isJobRealisticForProfile } from './cv-filter.js';
+import { geocodeSwedishLocation } from './geocoder.js';
+import { createApplicationEmlBuffer, buildGmailComposeUrl } from './eml-generator.js';
 import {
   testGeminiConnection,
   generateTailoredCoverLetter,
   rankJobsWithAI,
+  scoreBatchJobsWithAI,
   scanMissingQuestionsWithAI,
   solveFormQuestionsWithAI,
   getCachedModel,
@@ -116,6 +120,34 @@ function createWindow() {
   mainWindow.loadFile(path.join(ROOT_DIR, 'src', 'renderer', 'index.html'));
 }
 
+async function ensureHomeCoords(profile, settings) {
+  const city = String(profile?.city || '').trim();
+  const postalCode = String(profile?.postalCode || '').trim();
+  if (!city && !postalCode) return null;
+
+  const queryKey = `${city}|${postalCode}`.toLowerCase();
+  const cached = settings?.homeCoords;
+  if (
+    cached &&
+    cached.query === queryKey &&
+    Number.isFinite(cached.lat) &&
+    Number.isFinite(cached.lon)
+  ) {
+    return cached;
+  }
+
+  const geo = await geocodeSwedishLocation(city, postalCode).catch(() => null);
+  if (!geo) return null;
+  const savedCoords = {
+    query: queryKey,
+    lat: geo.lat,
+    lon: geo.lon,
+    label: geo.label || city || postalCode
+  };
+  storage.saveSettings({ homeCoords: savedCoords });
+  return savedCoords;
+}
+
 function registerIpcHandlers() {
   ipcMain.handle('app:info', () => ({
     name: 'PlatsSök AI',
@@ -212,6 +244,129 @@ function registerIpcHandlers() {
     return { ok: true, cv };
   });
 
+  ipcMain.handle('cv:reveal-folder', () => {
+    const profile = storage.loadProfile();
+    const cv = storage.ensureCvPdf(profile);
+    if (cv.filePath && fs.existsSync(cv.filePath)) {
+      shell.showItemInFolder(cv.filePath);
+      return { ok: true, filePath: cv.filePath };
+    }
+    return { ok: false, error: 'Ingen CV-fil hittades.' };
+  });
+
+  // Email-only Job Application Helpers (.eml with pre-attached CV PDF + Gmail compose)
+  ipcMain.handle('email:open-draft', async (_event, { job, coverLetter, recordApplied = true } = {}) => {
+    const profile = storage.loadProfile();
+    const cv = storage.ensureCvPdf(profile);
+    const to = String(job?._applyMeta?.email || job?.application_details?.email || '').trim();
+    if (!to) {
+      return { ok: false, error: 'Annonsen saknar en giltig e-postadress.' };
+    }
+    const finalLetter = coverLetter || profile.letter || '';
+    const subject = `Ansökan: ${job?.headline || 'Ledig tjänst'}${profile.name ? ` - ${profile.name}` : ''}`;
+    const emlBuf = createApplicationEmlBuffer({
+      to,
+      subject,
+      body: finalLetter,
+      attachmentPath: cv.filePath,
+      attachmentName: cv.name
+    });
+    const safeSlug = String(job?.employer?.name || 'ansokan')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^A-Za-z0-9]+/g, '_')
+      .slice(0, 32);
+    const emlPath = path.join(os.tmpdir(), `Platssok_${safeSlug}_${Date.now()}.eml`);
+    fs.writeFileSync(emlPath, emlBuf);
+
+    const openErr = await shell.openPath(emlPath);
+    let appliedJobs = null;
+    if (recordApplied && job?.id) {
+      storage.upsertAppliedJob({
+        jobId: job.id,
+        headline: job.headline || 'Jobbannons',
+        employer: job.employer?.name || '',
+        municipality: job.workplace_address?.municipality || '',
+        url: `mailto:${to}`,
+        appliedAt: new Date().toISOString(),
+        status: 'submitted',
+        statusLabel: 'E-postutkast öppnat (.eml)',
+        errorReason: '',
+        steps: [`Skapade .eml-utkast till ${to} med bifogat CV (${cv.name})`],
+        coverLetter: finalLetter
+      });
+      appliedJobs = storage.loadAppliedJobs();
+    }
+    if (openErr) {
+      return {
+        ok: false,
+        error: `Kunde inte öppna e-postprogram automatiskt (${openErr}). Använd "Öppna i Gmail" eller öppna filen manuellt.`,
+        emlPath,
+        appliedJobs
+      };
+    }
+    return { ok: true, to, emlPath, cvName: cv.name, appliedJobs };
+  });
+
+  ipcMain.handle('email:open-gmail', async (_event, { job, coverLetter, recordApplied = true } = {}) => {
+    const profile = storage.loadProfile();
+    const to = String(job?._applyMeta?.email || job?.application_details?.email || '').trim();
+    if (!to) {
+      return { ok: false, error: 'Annonsen saknar en giltig e-postadress.' };
+    }
+    const finalLetter = coverLetter || profile.letter || '';
+    const subject = `Ansökan: ${job?.headline || 'Ledig tjänst'}${profile.name ? ` - ${profile.name}` : ''}`;
+    const gmailUrl = buildGmailComposeUrl({ to, subject, body: finalLetter });
+    await shell.openExternal(gmailUrl);
+
+    let appliedJobs = null;
+    if (recordApplied && job?.id) {
+      storage.upsertAppliedJob({
+        jobId: job.id,
+        headline: job.headline || 'Jobbannons',
+        employer: job.employer?.name || '',
+        municipality: job.workplace_address?.municipality || '',
+        url: `mailto:${to}`,
+        appliedAt: new Date().toISOString(),
+        status: 'submitted',
+        statusLabel: 'Gmail-utkast öppnat',
+        errorReason: '',
+        steps: [`Öppnade förifyllt Gmail-utkast till ${to}`],
+        coverLetter: finalLetter
+      });
+      appliedJobs = storage.loadAppliedJobs();
+    }
+    return { ok: true, to, gmailUrl, appliedJobs };
+  });
+
+  // Blacklist, Hidden Jobs & Saved Search Presets
+  ipcMain.handle('jobs:hide', (_event, jobId) => {
+    return { ok: true, settings: storage.hideJob(jobId) };
+  });
+
+  ipcMain.handle('jobs:unhide', (_event, jobId) => {
+    if (!jobId || jobId === '*') {
+      return { ok: true, settings: storage.saveSettings({ hiddenJobIds: [] }) };
+    }
+    return { ok: true, settings: storage.unhideJob(jobId) };
+  });
+
+  ipcMain.handle('jobs:block-employer', (_event, employerName) => {
+    return { ok: true, settings: storage.blockEmployer(employerName) };
+  });
+
+  ipcMain.handle('jobs:unblock-employer', (_event, employerName) => {
+    return { ok: true, settings: storage.unblockEmployer(employerName) };
+  });
+
+  ipcMain.handle('presets:save', (_event, preset) => {
+    return { ok: true, settings: storage.saveSearchPreset(preset) };
+  });
+
+  ipcMain.handle('presets:delete', (_event, presetId) => {
+    return { ok: true, settings: storage.deleteSearchPreset(presetId) };
+  });
+
   // Backup Export / Import
   ipcMain.handle('backup:export', async () => {
     const res = await dialog.showSaveDialog(mainWindow, {
@@ -244,16 +399,148 @@ function registerIpcHandlers() {
 
   ipcMain.handle('jobs:search', async (_event, opts = {}) => {
     const profile = storage.loadProfile();
-    const { hits, totalAds, totalVacancies } = await searchJobs(opts);
+    const settings = storage.loadSettings();
+    const homeCoords = await ensureHomeCoords(profile, settings);
+
+    const requestedRadius = Number(opts.radiusKm) || 0;
+    let radiusWarning = '';
+    const searchOpts = { ...opts, homeCoords };
+    if (requestedRadius > 0) {
+      if (homeCoords) {
+        searchOpts.position = { lat: homeCoords.lat, lon: homeCoords.lon };
+        searchOpts.radiusKm = requestedRadius;
+      } else {
+        searchOpts.radiusKm = 0;
+        radiusWarning = 'Ange din stad eller ditt postnummer i Inställningar för att använda GPS-radie.';
+      }
+    }
+
+    const { hits, rawFetchedCount, totalAds, totalVacancies } = await searchJobs(searchOpts);
+    const visibleHits = opts.includeHidden
+      ? hits
+      : hits.filter((j) => !storage.isJobBlockedOrHidden(j, settings));
+    const hiddenOutCount = hits.length - visibleHits.length;
+
     const realisticOnly = opts.realisticOnly !== false;
-    const filtered = realisticOnly ? hits.filter((j) => isJobRealisticForProfile(j, profile)) : hits;
+    const filtered = realisticOnly
+      ? visibleHits.filter((j) => isJobRealisticForProfile(j, profile))
+      : visibleHits;
+
     return {
       jobs: filtered,
       rawCount: hits.length,
-      filteredOutCount: hits.length - filtered.length,
+      rawFetchedCount: rawFetchedCount ?? hits.length,
+      hiddenOutCount,
+      filteredOutCount: visibleHits.length - filtered.length,
       totalAds,
-      totalVacancies
+      totalVacancies,
+      homeCoords,
+      radiusWarning
     };
+  });
+
+  ipcMain.handle('jobs:score-batch', async (_event, jobs = []) => {
+    const profile = storage.loadProfile();
+    return scoreBatchJobsWithAI(jobs, profile);
+  });
+
+  ipcMain.handle('radar:scan', async (_event, { scoreWithAi = true } = {}) => {
+    const profile = storage.loadProfile();
+    const settings = storage.loadSettings();
+    const appliedIds = new Set(storage.loadAppliedJobs().map((x) => x.jobId));
+    const seenSet = new Set(settings.seenRadarJobIds || []);
+    const homeCoords = await ensureHomeCoords(profile, settings);
+
+    const presets =
+      Array.isArray(settings.savedSearches) && settings.savedSearches.length > 0
+        ? settings.savedSearches.slice(0, 5)
+        : [
+            {
+              id: 'default',
+              name: 'Standard',
+              q: settings.autoConfig?.q || '',
+              regions: settings.autoConfig?.region ? [settings.autoConfig.region] : [DEFAULT_REGION_ID],
+              radiusKm: Number(settings.autoConfig?.radiusKm) || 0,
+              categories: settings.autoConfig?.cat ? [settings.autoConfig.cat] : [],
+              remote: false
+            }
+          ];
+
+    const batches = await Promise.all(
+      presets.map((p) => {
+        const radiusKm = Number(p.radiusKm) || 0;
+        return searchJobs({
+          q: p.q || '',
+          regions: radiusKm > 0 && homeCoords ? [] : Array.isArray(p.regions) ? p.regions : [],
+          categories: Array.isArray(p.categories) ? p.categories : [],
+          remote: !!p.remote,
+          position: radiusKm > 0 && homeCoords ? { lat: homeCoords.lat, lon: homeCoords.lon } : null,
+          radiusKm: radiusKm > 0 && homeCoords ? radiusKm : 0,
+          homeCoords,
+          published: '1',
+          limit: 60
+        })
+          .then((r) => r.hits.map((h) => ({ ...h, _radarSource: p.name || 'Standard' })))
+          .catch(() => []);
+      })
+    );
+
+    const merged = deduplicateJobs(batches.flat());
+    const eligible = merged.filter(
+      (j) =>
+        !appliedIds.has(j.id) &&
+        !storage.isJobBlockedOrHidden(j, settings) &&
+        isJobRealisticForProfile(j, profile)
+    );
+
+    const annotated = eligible
+      .map((j) => ({
+        ...j,
+        _isNewRadar: !seenSet.has(j.id)
+      }))
+      .sort((a, b) => {
+        if (a._isNewRadar !== b._isNewRadar) return a._isNewRadar ? -1 : 1;
+        return new Date(b.publication_date || 0) - new Date(a.publication_date || 0);
+      })
+      .slice(0, 50);
+
+    let aiModel = null;
+    if (scoreWithAi && cleanApiKey(profile.apiKey) && annotated.length > 0) {
+      const toScore = annotated.slice(0, 15);
+      try {
+        const scored = await scoreBatchJobsWithAI(toScore, profile);
+        aiModel = scored.model;
+        const scoreMap = new Map(scored.scores.map((s) => [s.id, s]));
+        for (const job of annotated) {
+          const s = scoreMap.get(job.id);
+          if (s) {
+            job._aiScore = s.score;
+            job._aiReason = s.reason;
+          }
+        }
+      } catch {
+        // Non-fatal: radar still displays fresh 24h jobs even if Gemini is rate-limited
+      }
+    }
+
+    const scannedAt = new Date().toISOString();
+    const updatedSettings = storage.saveSettings({ lastRadarScanAt: scannedAt });
+    const newCount = annotated.filter((j) => j._isNewRadar).length;
+
+    return {
+      jobs: annotated,
+      newCount,
+      totalScanned: merged.length,
+      presetCount: presets.length,
+      scannedAt,
+      model: aiModel,
+      homeCoords,
+      settings: updatedSettings
+    };
+  });
+
+  ipcMain.handle('radar:mark-seen', (_event, jobIds = []) => {
+    return { ok: true, settings: storage.markRadarJobsSeen(jobIds) };
   });
 
   // Gemini AI
@@ -268,15 +555,23 @@ function registerIpcHandlers() {
     return generateTailoredCoverLetter(job, profile);
   });
 
-  ipcMain.handle('gemini:rank-jobs', async (_event, { q = '', region = '', published = 'all' } = {}) => {
+  ipcMain.handle('gemini:rank-jobs', async (_event, { q = '', region = '', radiusKm = 0, published = 'all' } = {}) => {
     const profile = storage.loadProfile();
+    const settings = storage.loadSettings();
+    const homeCoords = await ensureHomeCoords(profile, settings);
+    const useRadius = Number(radiusKm) > 0 && homeCoords;
     const { hits } = await searchJobs({
       q,
-      regions: region ? [region] : [],
+      regions: useRadius ? [] : region ? [region] : [],
+      position: useRadius ? { lat: homeCoords.lat, lon: homeCoords.lon } : null,
+      radiusKm: useRadius ? Number(radiusKm) : 0,
+      homeCoords,
       published,
       limit: 60
     });
-    const realistic = hits.filter((j) => isJobRealisticForProfile(j, profile)).slice(0, 25);
+    const realistic = hits
+      .filter((j) => !storage.isJobBlockedOrHidden(j, settings) && isJobRealisticForProfile(j, profile))
+      .slice(0, 25);
     if (!realistic.length) {
       return { matches: [], model: getCachedModel(), scanned: 0 };
     }
@@ -383,7 +678,7 @@ function registerIpcHandlers() {
     };
   });
 
-  ipcMain.handle('bot:apply-single', async (_event, { job, coverLetter, forceHeadless, forceShowBrowser } = {}) => {
+  ipcMain.handle('bot:apply-single', async (_event, { job, coverLetter, forceHeadless, forceShowBrowser, handover } = {}) => {
     const profile = storage.loadProfile();
     const settings = storage.loadSettings();
     const cv = storage.ensureCvPdf(profile);
@@ -398,11 +693,14 @@ function registerIpcHandlers() {
       job?.webpage_url ||
       (job?.id ? `https://arbetsformedlingen.se/platsbanken/annonser/${job.id}` : '');
 
-    const showBrowser = forceHeadless
-      ? false
-      : forceShowBrowser
-        ? true
-        : !!settings.showBrowser;
+    const isHandover = Boolean(handover);
+    const showBrowser = isHandover
+      ? true
+      : forceHeadless
+        ? false
+        : forceShowBrowser
+          ? true
+          : !!settings.showBrowser;
 
     const finalLetter = coverLetter || profile.letter || '';
     const payload = {
@@ -422,7 +720,8 @@ function registerIpcHandlers() {
       cvPdfPath: cv.filePath,
       cvFileName: cv.name,
       letterPdfBase64: createFormattedPdfBase64(finalLetter),
-      autoSubmit: !!settings.autoSubmit,
+      autoSubmit: isHandover ? false : !!settings.autoSubmit,
+      handover: isHandover,
       headless: !showBrowser,
       facts: {
         salutation: profile.salutation,
@@ -481,7 +780,7 @@ function registerIpcHandlers() {
       ? 'confirmed'
       : ok
         ? 'submitted'
-        : result.requiresManual
+        : result.requiresManual || result.handoverCompleted
           ? 'manual'
           : 'failed';
 
@@ -491,7 +790,8 @@ function registerIpcHandlers() {
       shouldAutoReportFailure({
         status,
         requiresManual: result.requiresManual,
-        cancelled: result.cancelled
+        cancelled: result.cancelled,
+        handoverCompleted: result.handoverCompleted
       })
     ) {
       try {
@@ -527,7 +827,7 @@ function registerIpcHandlers() {
       appliedAt: new Date().toISOString(),
       status,
       statusLabel: result.statusLabel,
-      errorReason: ok ? '' : result.error || 'Boten kunde inte slutföra ansökan.',
+      errorReason: ok || result.handoverCompleted ? '' : result.error || 'Boten kunde inte slutföra ansökan.',
       steps: result.steps || [],
       screenshotBase64: result.screenshotBase64 || '',
       unansweredQuestions: result.unansweredQuestions || [],
@@ -542,6 +842,7 @@ function registerIpcHandlers() {
       statusLabel: result.statusLabel,
       errorReason: record.errorReason,
       requiresManual: !!result.requiresManual,
+      handoverCompleted: !!result.handoverCompleted,
       issueReport,
       record,
       appliedJobs: storage.loadAppliedJobs()

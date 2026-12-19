@@ -19,12 +19,28 @@ contextBridge.exposeInMainWorld('platssokAPI', {
   uploadCvPdf: () => ipcRenderer.invoke('cv:upload-dialog'),
   openCvPdf: () => ipcRenderer.invoke('cv:open'),
   resetCvPdf: () => ipcRenderer.invoke('cv:reset'),
+  revealCvInFolder: () => ipcRenderer.invoke('cv:reveal-folder'),
+
+  // Email-only Job Application Helpers
+  openEmailDraft: (args) => ipcRenderer.invoke('email:open-draft', args),
+  openGmailDraft: (args) => ipcRenderer.invoke('email:open-gmail', args),
+
+  // Blacklist, Hidden Jobs & Saved Search Presets
+  hideJob: (jobId) => ipcRenderer.invoke('jobs:hide', jobId),
+  unhideJob: (jobId) => ipcRenderer.invoke('jobs:unhide', jobId),
+  blockEmployer: (name) => ipcRenderer.invoke('jobs:block-employer', name),
+  unblockEmployer: (name) => ipcRenderer.invoke('jobs:unblock-employer', name),
+  saveSearchPreset: (preset) => ipcRenderer.invoke('presets:save', preset),
+  deleteSearchPreset: (presetId) => ipcRenderer.invoke('presets:delete', presetId),
 
   exportBackup: () => ipcRenderer.invoke('backup:export'),
   importBackup: () => ipcRenderer.invoke('backup:import'),
 
-  // Arbetsförmedlingen JobTech API
+  // Arbetsförmedlingen JobTech API & 24h Radar
   searchJobs: (opts) => ipcRenderer.invoke('jobs:search', opts),
+  scoreBatchJobs: (jobs) => ipcRenderer.invoke('jobs:score-batch', jobs),
+  scanRadar: (opts) => ipcRenderer.invoke('radar:scan', opts),
+  markRadarSeen: (jobIds) => ipcRenderer.invoke('radar:mark-seen', jobIds),
   getOccupationFields: () => ipcRenderer.invoke('jobs:occupation-fields'),
 
   // Gemini AI

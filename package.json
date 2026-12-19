@@ -1,6 +1,6 @@
 {
   "name": "platssok-ai-desktop",
-  "version": "4.0.0",
+  "version": "4.5.0",
   "private": true,
   "type": "module",
   "description": "PlatsSök AI — Modern Windows desktop app for Arbetsförmedlingen job search, Gemini AI matching, and automated Playwright job applications",

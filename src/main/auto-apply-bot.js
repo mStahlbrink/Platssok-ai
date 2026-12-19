@@ -1,14 +1,16 @@
-// PlatsSök AI — Hardened Auto-Apply Engine v4.1 (Playwright + Hybrid Rules/Gemini Form Solver)
+// PlatsSök AI — Hardened Auto-Apply Engine v4.5 (Playwright + Multi-Step Wizard + Handover + Hybrid Rules/Gemini)
 // Features:
 // - Automatic browser fallback: Playwright Chromium -> Microsoft Edge -> Google Chrome
 // - Single-flight run lock + instant user cancellation
 // - Live step streaming to the desktop UI
-// - Smart file-input label matching (CV vs Cover Letter)
+// - Smart file-input label matching (CV vs Cover Letter), uploaded before contact fields
+// - Multi-step ATS wizard navigation (Nästa / Fortsätt / Next / Continue, up to 5 steps)
+// - Interactive Handover mode ("Fyll i & låt mig slutföra") — pre-fills visible browser without timeout
 // - Deterministic rules + customQA matching across radios, checkbox groups, and dropdowns
 // - Hybrid Gemini AI form solver for multi-choice radios, multi-select checkbox groups, dropdowns & text fields
 // - Safe stop before Submit when required questions remain genuinely unanswerable
 // - Question-level validation error extraction & sanitized DOM diagnostics for Antigravity triage
-// - Immediate CAPTCHA / BankID detection (stops cleanly for manual completion)
+// - Immediate CAPTCHA / BankID detection (stops cleanly in headless mode, hands over in interactive mode)
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -17,8 +19,12 @@ import { execFile } from 'node:child_process';
 import { chromium } from 'playwright';
 import { createFormattedPdfBuffer } from './pdf-generator.js';
 
-export const ENGINE_VERSION = '4.3';
+export const ENGINE_VERSION = '4.5';
 const JOB_TIMEOUT_MS = 60000;
+const MAX_WIZARD_STEPS = 5;
+const CONFIRM_RX =
+  /tack för din ansökan|ansökan är skickad|ansökan har skickats|ansökan mottagen|din ansökan har registrerats|vi har tagit emot din ansökan|thank you for applying|application submitted|application received/i;
+const WIZARD_NEXT_RX = /^(nästa(\s+steg)?|fortsätt|gå\s+vidare|vidare|next(\s+step)?|continue|proceed)$/i;
 
 export function makeShortName(fullName) {
   const parts = String(fullName || 'Kandidat').trim().split(/\s+/);
@@ -832,9 +838,16 @@ async function extractValidationErrorsAndSnapshot(page) {
           });
           const errEl = box.querySelector('[role="alert"], .error, .field-error, .invalid-feedback, [class*="error" i]');
           const h = box.querySelector('legend, h3, h4, label, p');
+          const boxText = box.innerText || '';
+          const required =
+            inputs.some((i) => i.required || i.getAttribute('aria-required') === 'true') ||
+            box.getAttribute('aria-required') === 'true' ||
+            boxText.includes('*') ||
+            /måste anges|obligatorisk|required/i.test(boxText);
           boxes.push({
             question: clean(h?.innerText || '').slice(0, 200),
             type: inputs[0]?.type || inputs[0]?.tagName?.toLowerCase() || 'unknown',
+            required,
             options: options.slice(0, 15),
             answered,
             validationError: clean(errEl?.innerText || '').slice(0, 120)
@@ -859,13 +872,15 @@ async function fillContactInputsInFrame(frame, payload) {
   let filledFields = 0;
   const fillIf = async (sel, val) => {
     if (!val) return;
+    const strVal = String(val);
     const locator = frame.locator(sel);
-    const count = Math.min(3, await locator.count().catch(() => 0));
+    const count = Math.min(10, await locator.count().catch(() => 0));
     for (let i = 0; i < count; i++) {
       const el = locator.nth(i);
       if (!(await el.isVisible().catch(() => false))) continue;
-      const locked = await el
+      const unavailable = await el
         .evaluate((node) => {
+          if (node.disabled || node.readOnly || node.type === 'search' || node.type === 'hidden') return true;
           let cur = node;
           while (cur && cur !== document.body) {
             if (window.getComputedStyle(cur).pointerEvents === 'none') return true;
@@ -874,14 +889,36 @@ async function fillContactInputsInFrame(frame, payload) {
           return false;
         })
         .catch(() => false);
-      if (locked) continue;
+      if (unavailable) continue;
       const cur = await el.inputValue({ timeout: 1500 }).catch(() => '');
-      if (cur) return;
+      if (cur && cur.trim()) return;
       const ok = await el
-        .fill(String(val), { timeout: 2500 })
+        .fill(strVal, { timeout: 2500 })
         .then(() => true)
         .catch(() => false);
-      if (ok) {
+      let stuck = ok ? await el.inputValue({ timeout: 1000 }).catch(() => '') : '';
+      if (!stuck) {
+        // Fallback for controlled inputs where Playwright fill() did not commit value
+        stuck = await el
+          .evaluate((node, v) => {
+            const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+            if (proto?.set) proto.set.call(node, v);
+            else node.value = v;
+            node.dispatchEvent(new Event('input', { bubbles: true }));
+            node.dispatchEvent(new Event('change', { bubbles: true }));
+            node.dispatchEvent(new Event('blur', { bubbles: true }));
+            return node.value || '';
+          }, strVal)
+          .catch(() => '');
+      } else {
+        await el
+          .evaluate((node) => {
+            node.dispatchEvent(new Event('change', { bubbles: true }));
+            node.dispatchEvent(new Event('blur', { bubbles: true }));
+          })
+          .catch(() => {});
+      }
+      if (stuck && stuck.trim()) {
         filledFields++;
         return;
       }
@@ -918,15 +955,11 @@ async function fillContactInputsInFrame(frame, payload) {
   return filledFields;
 }
 
-async function fillStandardFieldsInFrame(frame, payload, files, pushStep) {
-  if (isTrackerFrameUrl(frame.url())) return 0;
-
-  let filledFields = await fillContactInputsInFrame(frame, payload);
-
-  // Fill ONLY the actual cover-letter textarea (never overwrite screening question textareas like "Beskriv vad service betyder...")
-  if (payload.coverLetter) {
-    const coverFilled = await frame
-      .evaluate((letter) => {
+async function fillCoverLetterInFrame(frame, coverLetter, { allowSingleFallback = false } = {}) {
+  if (!coverLetter || isTrackerFrameUrl(frame.url())) return false;
+  return frame
+    .evaluate(
+      ({ letter, singleFallback }) => {
         const isLocked = (el) => {
           let cur = el;
           while (cur && cur !== document.body) {
@@ -946,7 +979,7 @@ async function fillStandardFieldsInFrame(frame, payload, files, pushStep) {
           return /cover[_-]?letter|personligt brev|motivering|\bbrev\b|presentation/i.test(meta);
         };
         let target = all.find(isCoverMeta);
-        if (!target && all.length === 1 && !all[0].closest('.question') && !/answers_attributes/i.test(all[0].name || '')) {
+        if (!target && singleFallback && all.length === 1 && !all[0].closest('.question') && !/answers_attributes/i.test(all[0].name || '')) {
           target = all[0];
         }
         if (!target) return false;
@@ -957,26 +990,33 @@ async function fillStandardFieldsInFrame(frame, payload, files, pushStep) {
         target.dispatchEvent(new Event('change', { bubbles: true }));
         target.dispatchEvent(new Event('blur', { bubbles: true }));
         return true;
-      }, payload.coverLetter)
-      .catch(() => false);
-    if (coverFilled) {
-      filledFields++;
-      pushStep('Fyllde i personligt brev i textfält');
-    }
-  }
+      },
+      { letter: coverLetter, singleFallback: allowSingleFallback }
+    )
+    .catch(() => false);
+}
 
-  // Enhanced file upload matching: checks id, name, aria-label, container label, and avoids duplicating CV into "Övriga dokument"
+async function fillStandardFieldsInFrame(frame, payload, files, pushStep) {
+  if (isTrackerFrameUrl(frame.url())) return 0;
+
+  let filledFields = 0;
+
+  // Upload CV / Cover Letter BEFORE filling contact inputs: ATS platforms like Teamtailor
+  // run an async resume-parser after CV upload that can overwrite/reset contact fields.
   const fileInputs = frame.locator('input[type="file"]');
   const fileCount = Math.min(4, await fileInputs.count().catch(() => 0));
   let uploadedCv = false;
   let uploadedLetter = false;
+  let uploadedAnyFile = false;
   for (let i = 0; i < fileCount; i++) {
     const fi = fileInputs.nth(i);
+    const alreadyHasFile = await fi.evaluate((el) => Boolean(el.files && el.files.length > 0)).catch(() => false);
+    if (alreadyHasFile) continue;
     const meta = await fi
       .evaluate((el) => {
         const lbl = el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`)?.innerText || '' : '';
-        const parentTxt = (el.closest('label, .form-group, .field, section, div.mb-24, div')?.parentElement?.innerText || '').slice(0, 160);
-        return `${el.name || ''} ${el.id || ''} ${el.getAttribute('aria-label') || ''} ${lbl} ${parentTxt}`.toLowerCase();
+        const boxTxt = (el.closest('label, .form-group, .field, div.mb-24, section, div')?.innerText || '').slice(0, 160);
+        return `${el.name || ''} ${el.id || ''} ${el.getAttribute('aria-label') || ''} ${lbl} ${boxTxt}`.toLowerCase();
       })
       .catch(() => '');
 
@@ -997,8 +1037,22 @@ async function fillStandardFieldsInFrame(frame, payload, files, pushStep) {
     if (targetFile) {
       await fi.setInputFiles(targetFile, { timeout: 4000 }).catch(() => {});
       filledFields++;
+      uploadedAnyFile = true;
       pushStep(`Laddade upp ${path.basename(targetFile)}`);
     }
+  }
+
+  if (uploadedAnyFile) {
+    // Allow async CV upload / resume-parser autofill callbacks to settle before filling contact fields
+    await frame.waitForTimeout(800).catch(() => {});
+  }
+
+  filledFields += await fillContactInputsInFrame(frame, payload);
+
+  // Fill ONLY the actual cover-letter textarea (never overwrite screening question textareas)
+  if (await fillCoverLetterInFrame(frame, payload.coverLetter, { allowSingleFallback: true })) {
+    filledFields++;
+    pushStep('Fyllde i personligt brev i textfält');
   }
 
   await fillSelectsDeterministic(frame, payload, pushStep);
@@ -1182,6 +1236,143 @@ async function solveAllScreeningQuestionsHybrid(page, payload, pushStep, unanswe
   return { frameByQid };
 }
 
+async function ensureUnlockedStandardFields(page, payload, pushStep, contactStepLabel = 'Fyllde i %d kontaktuppgifter i upplåst sektion') {
+  let touched = 0;
+  for (const frame of page.frames()) {
+    if (isTrackerFrameUrl(frame.url())) continue;
+    const contacts = await fillContactInputsInFrame(frame, payload);
+    if (contacts > 0) {
+      touched += contacts;
+      pushStep(contactStepLabel.replace('%d', String(contacts)));
+    }
+    const consentCount = await checkConsentCheckboxesInFrame(frame, pushStep);
+    touched += consentCount;
+    if (await fillCoverLetterInFrame(frame, payload.coverLetter)) {
+      touched++;
+      pushStep('Fyllde i personligt brev i upplåst textfält');
+    }
+  }
+  return touched;
+}
+
+async function findActiveSubmitButton(page) {
+  for (const frame of page.frames()) {
+    if (isTrackerFrameUrl(frame.url())) continue;
+    const candidates = frame.locator(
+      'button[type="submit"], input[type="submit"], button:has-text("Skicka ansökan"), button:has-text("Skicka in"), button:has-text("Sök tjänsten"), button:has-text("Slutför"), button:has-text("Submit application"), button:has-text("Submit"), button:has-text("Skicka")'
+    );
+    const count = await candidates.count().catch(() => 0);
+    for (let i = count - 1; i >= 0; i--) {
+      const btn = candidates.nth(i);
+      if (!(await btn.isVisible().catch(() => false))) continue;
+      if (!(await btn.isEnabled().catch(() => false))) continue;
+      const isPointerBlocked = await btn
+        .evaluate((el) => {
+          let cur = el;
+          while (cur && cur !== document.body) {
+            if (window.getComputedStyle(cur).pointerEvents === 'none') return true;
+            cur = cur.parentElement;
+          }
+          return false;
+        })
+        .catch(() => false);
+      if (isPointerBlocked) continue;
+      const rawTxt = (
+        (await btn.innerText().catch(() => '')) ||
+        (await btn.getAttribute('value').catch(() => '')) ||
+        ''
+      )
+        .replace(/\s+/g, ' ')
+        .trim();
+      const txt = rawTxt.toLowerCase();
+      if (/logga in|sign in|sök jobb|search|prenumerera|avbryt|cancel|dela|share|linkedin/i.test(txt)) continue;
+      // Exclude wizard step progression buttons (Nästa / Fortsätt / Next / Continue)
+      if (WIZARD_NEXT_RX.test(rawTxt)) continue;
+      return { frame, btn, text: rawTxt };
+    }
+  }
+  return null;
+}
+
+async function clickNextWizardButton(page, stepNum, pushStep) {
+  for (const frame of page.frames()) {
+    if (isTrackerFrameUrl(frame.url())) continue;
+    const candidates = frame.locator(
+      'button, input[type="button"], input[type="submit"], a[role="button"]'
+    );
+    const count = Math.min(80, await candidates.count().catch(() => 0));
+    for (let i = 0; i < count; i++) {
+      const btn = candidates.nth(i);
+      if (!(await btn.isVisible().catch(() => false))) continue;
+      if (!(await btn.isEnabled().catch(() => false))) continue;
+      const info = await btn
+        .evaluate((el) => {
+          let cur = el;
+          while (cur && cur !== document.body) {
+            if (window.getComputedStyle(cur).pointerEvents === 'none') return { blocked: true, txt: '' };
+            cur = cur.parentElement;
+          }
+          const inCookieOrNav = Boolean(
+            el.closest('nav, header, footer, [id*="cookie" i], [class*="cookie" i], [class*="carousel" i], [class*="slider" i]')
+          );
+          const raw = (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+          return { blocked: inCookieOrNav, txt: raw };
+        })
+        .catch(() => ({ blocked: true, txt: '' }));
+      if (info.blocked || !info.txt) continue;
+      if (!WIZARD_NEXT_RX.test(info.txt)) continue;
+
+      await btn.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+      await btn.click({ timeout: 4000 }).catch(() => {});
+      pushStep(`Gick vidare till steg ${stepNum + 1} (${info.txt})`);
+      return true;
+    }
+  }
+  return false;
+}
+
+async function clickSubmitButtonOnPage(page, pushStep) {
+  const found = await findActiveSubmitButton(page);
+  if (!found) return false;
+  await found.btn.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+  await found.btn.click({ timeout: 4000 }).catch(() => {});
+  pushStep('Klickade på Skicka / Ansök-knapp');
+  await page.waitForTimeout(3000);
+  return true;
+}
+
+async function waitForHandoverCompletion(browser, context, sessionFile, holder, pushStep, initialShotBuf = null) {
+  let confirmed = false;
+  let confirmedShotBuf = initialShotBuf;
+
+  while (!holder.cancelled && browser.isConnected()) {
+    const pages = context.pages().filter((p) => !p.isClosed());
+    if (!pages.length) break;
+
+    if (!confirmed) {
+      for (const p of pages) {
+        const bodyText = await p.evaluate(() => document.body?.innerText || '').catch(() => '');
+        if (CONFIRM_RX.test(bodyText)) {
+          confirmed = true;
+          confirmedShotBuf = (await p.screenshot({ type: 'jpeg', quality: 60, timeout: 4000 }).catch(() => null)) || confirmedShotBuf;
+          if (sessionFile) {
+            await context.storageState({ path: sessionFile }).catch(() => {});
+          }
+          pushStep('Kvittens upptäckt i webbläsarfönstret! Du kan stänga fönstret nu.');
+          break;
+        }
+      }
+    }
+
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+
+  return {
+    confirmed,
+    screenshotBase64: confirmedShotBuf ? confirmedShotBuf.toString('base64') : ''
+  };
+}
+
 export class AutoApplyEngine {
   constructor(sessionFile) {
     this.sessionFile = sessionFile;
@@ -1250,27 +1441,33 @@ export class AutoApplyEngine {
     };
 
     let timer;
+    const isHandover = Boolean(payload.handover);
+    const runHeadless = isHandover ? false : payload.headless !== false;
     try {
       const cancelOrTimeout = new Promise((_, reject) => {
         holder.abortReject = reject;
-        timer = setTimeout(
-          () =>
-            reject(
-              new Error(
-                `Tidsgräns (${JOB_TIMEOUT_MS / 1000}s) överskreds — sidan svarade inte eller krävde manuellt steg.`
-              )
-            ),
-          JOB_TIMEOUT_MS
-        );
+        if (!isHandover) {
+          timer = setTimeout(
+            () =>
+              reject(
+                new Error(
+                  `Tidsgräns (${JOB_TIMEOUT_MS / 1000}s) överskreds — sidan svarade inte eller krävde manuellt steg.`
+                )
+              ),
+            JOB_TIMEOUT_MS
+          );
+        }
       });
 
       const innerPromise = (async () => {
         const files = writeTempFiles(payload);
         holder.filesDir = files.dir;
 
-        const { browser, engineName } = await launchBrowserWithFallback(payload.headless !== false);
+        const { browser, engineName } = await launchBrowserWithFallback(runHeadless);
         holder.browser = browser;
-        pushStep(`Startade ${engineName} (${payload.headless !== false ? 'bakgrund' : 'synligt fönster'})`);
+        pushStep(
+          `Startade ${engineName} (${isHandover ? 'interaktivt fönster — ingen tidsgräns' : runHeadless ? 'bakgrund' : 'synligt fönster'})`
+        );
 
         const ctxOpts = { locale: 'sv-SE', viewport: { width: 1280, height: 860 } };
         if (this.sessionFile && fs.existsSync(this.sessionFile)) {
@@ -1284,8 +1481,41 @@ export class AutoApplyEngine {
         await page.waitForTimeout(1600);
         pushStep(`Öppnade ${page.url()}`);
 
+        const finishInHandoverMode = async (reasonMsg) => {
+          if (this.sessionFile) {
+            await context.storageState({ path: this.sessionFile }).catch(() => {});
+          }
+          const initialShot = await page.screenshot({ type: 'jpeg', quality: 60, timeout: 4000 }).catch(() => null);
+          pushStep(reasonMsg);
+          const handoverRes = await waitForHandoverCompletion(
+            browser,
+            context,
+            this.sessionFile,
+            holder,
+            pushStep,
+            initialShot
+          );
+          return {
+            submitted: handoverRes.confirmed,
+            confirmed: handoverRes.confirmed,
+            cancelled: false,
+            handoverCompleted: true,
+            statusLabel: handoverRes.confirmed ? 'Bekräftad & skickad' : 'Slutförd manuellt',
+            error: '',
+            steps,
+            unansweredQuestions,
+            formSnapshot: [],
+            screenshotBase64: handoverRes.screenshotBase64
+          };
+        };
+
         const manualGateEarly = await detectManualGate(page);
         if (manualGateEarly) {
+          if (isHandover) {
+            return await finishInHandoverMode(
+              `${manualGateEarly} Fönstret hålls öppet tills du loggat in/skickat och stängt det.`
+            );
+          }
           const shotBuf = await page.screenshot({ type: 'jpeg', quality: 55, timeout: 4000 }).catch(() => null);
           return {
             submitted: false,
@@ -1342,6 +1572,11 @@ export class AutoApplyEngine {
 
         const manualGateMid = await detectManualGate(page);
         if (manualGateMid) {
+          if (isHandover) {
+            return await finishInHandoverMode(
+              `${manualGateMid} Fönstret hålls öppet tills du slutfört och stängt det.`
+            );
+          }
           const shotBuf = await page.screenshot({ type: 'jpeg', quality: 55, timeout: 4000 }).catch(() => null);
           return {
             submitted: false,
@@ -1359,71 +1594,115 @@ export class AutoApplyEngine {
 
         await handleAxfoodLogin(page, payload, pushStep);
 
+        // Multi-step ATS wizard loop (handles single-page forms AND multi-step wizards like Varbi, ReachMee, Workday, Jobylon)
         let totalFilled = 0;
-        for (const frame of page.frames()) {
-          if (holder.cancelled) throw new Error('Avbruten av användaren.');
-          totalFilled += await fillStandardFieldsInFrame(frame, payload, files, pushStep);
-        }
-        if (totalFilled > 0) {
-          pushStep(`Fyllde i ${totalFilled} standardfält & bilagor`);
-        }
-
-        // 2-Pass Progressive Form Unlock Flow (handles Teamtailor's gated `pointer-events-none` sections!):
-        // Pass 1 answers opening questions -> waits for progressive section unlock -> Pass 2 fills newly unlocked
-        // questions, cover letter, and GDPR consent before Submit!
         let frameByQid = new Map();
-        for (let pass = 0; pass < 2; pass++) {
+        let globalPassCounter = 0;
+        let confirmedDuringWizard = false;
+
+        for (let wizardStep = 0; wizardStep < MAX_WIZARD_STEPS; wizardStep++) {
           if (holder.cancelled) throw new Error('Avbruten av användaren.');
-          const resPass = await solveAllScreeningQuestionsHybrid(page, payload, pushStep, unansweredQuestions, pass);
-          for (const [k, v] of resPass.frameByQid.entries()) frameByQid.set(k, v);
-          await page.waitForTimeout(700);
-          // Re-run contact fields, cover letter & GDPR consent on newly unlocked sections!
+
+          let stepFilled = 0;
           for (const frame of page.frames()) {
-            if (isTrackerFrameUrl(frame.url())) continue;
-            const unlockedContacts = await fillContactInputsInFrame(frame, payload);
-            if (unlockedContacts > 0) {
-              pushStep(`Fyllde i ${unlockedContacts} kontaktuppgifter i upplåst sektion`);
-            }
-            await checkConsentCheckboxesInFrame(frame, pushStep);
-            if (payload.coverLetter) {
-              const cf = await frame
-                .evaluate((letter) => {
-                  const isLocked = (el) => {
-                    let cur = el;
-                    while (cur && cur !== document.body) {
-                      if (window.getComputedStyle(cur).pointerEvents === 'none') return true;
-                      cur = cur.parentElement;
-                    }
-                    return false;
-                  };
-                  const all = Array.from(document.querySelectorAll('textarea')).filter((t) => {
-                    const r = t.getBoundingClientRect();
-                    return (r.width > 0 || r.height > 0) && !isLocked(t) && !(t.value || '').trim();
-                  });
-                  const target = all.find((t) => {
-                    const parentTxt = (t.parentElement?.innerText || '').slice(0, 120);
-                    return /cover[_-]?letter|personligt brev|motivering|\bbrev\b/i.test(
-                      `${t.name || ''} ${t.id || ''} ${parentTxt}`.toLowerCase()
-                    );
-                  });
-                  if (!target) return false;
-                  const proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
-                  if (proto?.set) proto.set.call(target, letter);
-                  else target.value = letter;
-                  target.dispatchEvent(new Event('input', { bubbles: true }));
-                  target.dispatchEvent(new Event('change', { bubbles: true }));
-                  target.dispatchEvent(new Event('blur', { bubbles: true }));
-                  return true;
-                }, payload.coverLetter)
-                .catch(() => false);
-              if (cf) pushStep('Fyllde i personligt brev i upplåst textfält');
-            }
+            if (holder.cancelled) throw new Error('Avbruten av användaren.');
+            stepFilled += await fillStandardFieldsInFrame(frame, payload, files, pushStep);
           }
-          // If no required unknowns yet and nothing more locked, check whether Pass 2 found new questions
-          if (pass === 0 && unansweredQuestions.some((q) => q.required)) break;
+          totalFilled += stepFilled;
+          if (stepFilled > 0) {
+            pushStep(
+              wizardStep === 0
+                ? `Fyllde i ${stepFilled} standardfält & bilagor`
+                : `Steg ${wizardStep + 1}: fyllde i ${stepFilled} fält & bilagor`
+            );
+          }
+
+          // 2-Pass Progressive Form Unlock Flow (handles Teamtailor's gated `pointer-events-none` sections):
+          for (let pass = 0; pass < 2; pass++) {
+            if (holder.cancelled) throw new Error('Avbruten av användaren.');
+            const resPass = await solveAllScreeningQuestionsHybrid(
+              page,
+              payload,
+              pushStep,
+              unansweredQuestions,
+              globalPassCounter++
+            );
+            for (const [k, v] of resPass.frameByQid.entries()) frameByQid.set(k, v);
+            await page.waitForTimeout(700);
+            // Re-run contact fields, cover letter & GDPR consent on newly unlocked sections
+            await ensureUnlockedStandardFields(page, payload, pushStep);
+            if (pass === 0 && unansweredQuestions.some((q) => q.required)) break;
+          }
+
+          // Stop advancing if required screening questions remain unanswered
+          if (unansweredQuestions.some((q) => q.required)) break;
+
+          // If a real final Submit button is already visible & active, stop wizard progression and proceed to Submit / Handover
+          const activeSubmit = await findActiveSubmitButton(page);
+          if (activeSubmit) break;
+
+          // Check if there is a multi-step "Nästa" / "Fortsätt" / "Next" button
+          const beforeSig = await page
+            .evaluate(() => `${location.href}::${(document.body?.innerText || '').slice(0, 600)}`)
+            .catch(() => '');
+          const advanced = await clickNextWizardButton(page, wizardStep + 1, pushStep);
+          if (!advanced) break;
+
+          await page.waitForLoadState('domcontentloaded', { timeout: 6000 }).catch(() => {});
+          await page.waitForTimeout(1000);
+
+          const afterText = await page.evaluate(() => document.body?.innerText || '').catch(() => '');
+          if (CONFIRM_RX.test(afterText)) {
+            confirmedDuringWizard = true;
+            pushStep('Kvittens bekräftad på sidan');
+            break;
+          }
+          const afterSig = `${page.url()}::${afterText.slice(0, 600)}`;
+          if (afterSig === beforeSig) break;
         }
 
         const unknownRequired = unansweredQuestions.filter((q) => q.required);
+
+        // Final pre-submit guard: verify contact fields/consent/cover letter were not cleared by async CV parsing
+        await page.waitForLoadState('networkidle', { timeout: 1500 }).catch(() => {});
+        await ensureUnlockedStandardFields(page, payload, pushStep, 'Återställde %d kontaktuppgifter före inskick');
+
+        // Interactive Handover mode: leave browser open so user can review, answer any final items, solve CAPTCHA, and click Submit
+        if (isHandover) {
+          if (confirmedDuringWizard) {
+            if (this.sessionFile) await context.storageState({ path: this.sessionFile }).catch(() => {});
+            const shotBuf = await page.screenshot({ type: 'jpeg', quality: 60, timeout: 4000 }).catch(() => null);
+            return {
+              submitted: true,
+              confirmed: true,
+              cancelled: false,
+              handoverCompleted: true,
+              statusLabel: 'Bekräftad & skickad',
+              error: '',
+              steps,
+              unansweredQuestions,
+              formSnapshot: [],
+              screenshotBase64: shotBuf ? shotBuf.toString('base64') : ''
+            };
+          }
+          if (unknownRequired.length > 0) {
+            const firstQ = unknownRequired[0];
+            const qFrame = frameByQid.get(firstQ.id);
+            if (qFrame) {
+              await qFrame
+                .locator(`[data-platssok-qbox="${firstQ.id}"]`)
+                .first()
+                .scrollIntoViewIfNeeded({ timeout: 2000 })
+                .catch(() => {});
+            }
+          }
+          return await finishInHandoverMode(
+            unknownRequired.length > 0
+              ? `Formuläret är förifyllt (${unknownRequired.length} frågor kvar). Slutför och skicka i webbläsarfönstret — stäng det när du är klar.`
+              : 'Formuläret är förifyllt! Granska och klicka Skicka i webbläsarfönstret — stäng fönstret när du är klar.'
+          );
+        }
+
         if (unknownRequired.length > 0 && payload.autoSubmit) {
           pushStep(`Stannade säkert före inskick — ${unknownRequired.length} obligatoriska frågor kräver ditt svar`);
           // Scroll first unanswered required question into view for a clear screenshot
@@ -1456,71 +1735,57 @@ export class AutoApplyEngine {
           };
         }
 
-        let submitted = false;
-        let confirmed = false;
+        let submitted = confirmedDuringWizard;
+        let confirmed = confirmedDuringWizard;
         let error = '';
 
-        if (payload.autoSubmit) {
-          for (const frame of page.frames()) {
-            if (isTrackerFrameUrl(frame.url())) continue;
-            const candidates = frame.locator(
-              'button[type="submit"], input[type="submit"], button:has-text("Skicka ansökan"), button:has-text("Skicka in"), button:has-text("Sök tjänsten"), button:has-text("Slutför"), button:has-text("Submit application"), button:has-text("Submit"), button:has-text("Skicka")'
-            );
-            const count = await candidates.count().catch(() => 0);
-            for (let i = count - 1; i >= 0; i--) {
-              const btn = candidates.nth(i);
-              if (!(await btn.isVisible().catch(() => false))) continue;
-              if (!(await btn.isEnabled().catch(() => false))) continue;
-              const isPointerBlocked = await btn
-                .evaluate((el) => {
-                  let cur = el;
-                  while (cur && cur !== document.body) {
-                    if (window.getComputedStyle(cur).pointerEvents === 'none') return true;
-                    cur = cur.parentElement;
-                  }
-                  return false;
-                })
-                .catch(() => false);
-              if (isPointerBlocked) continue;
-              const txt = (
-                (await btn.innerText().catch(() => '')) ||
-                (await btn.getAttribute('value').catch(() => '')) ||
-                ''
-              ).toLowerCase();
-              if (/logga in|sign in|sök jobb|search|prenumerera|avbryt|cancel|dela|share|linkedin/i.test(txt)) continue;
-
-              await btn.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
-              await btn.click({ timeout: 4000 }).catch(() => {});
-              submitted = true;
-              pushStep('Klickade på Skicka / Ansök-knapp');
-              await page.waitForTimeout(3000);
-              break;
+        if (!confirmed) {
+          if (payload.autoSubmit) {
+            submitted = await clickSubmitButtonOnPage(page, pushStep);
+            if (!submitted) {
+              error = 'Formuläret fylldes i men boten hittade ingen aktiv Skicka/Ansök-knapp.';
             }
-            if (submitted) break;
+          } else {
+            pushStep('Auto-submit är avstängt — formuläret fylldes i utan att skickas');
           }
-          if (!submitted) {
-            error = 'Formuläret fylldes i men boten hittade ingen aktiv Skicka/Ansök-knapp.';
-          }
-        } else {
-          pushStep('Auto-submit är avstängt — formuläret fylldes i utan att skickas');
         }
 
-        const pageText = await page.evaluate(() => document.body?.innerText || '').catch(() => '');
+        let pageText = confirmed ? '' : await page.evaluate(() => document.body?.innerText || '').catch(() => '');
         let formSnapshot = [];
-        if (
-          /tack för din ansökan|ansökan är skickad|ansökan har skickats|ansökan mottagen|din ansökan har registrerats|vi har tagit emot din ansökan|thank you for applying|application submitted|application received/i.test(
-            pageText
-          )
-        ) {
+        if (confirmed || CONFIRM_RX.test(pageText)) {
           confirmed = true;
           submitted = true;
-          pushStep('Kvittens bekräftad på sidan');
+          if (!confirmedDuringWizard) pushStep('Kvittens bekräftad på sidan');
         } else {
-          const diag = await extractValidationErrorsAndSnapshot(page);
-          formSnapshot = diag.formSnapshot;
-          if (submitted && diag.errors.length) {
-            submitted = false;
-            error = 'Valideringsfel på sidan: ' + diag.errors.join(' | ');
+          let diag = await extractValidationErrorsAndSnapshot(page);
+          if (submitted && diag.errors.length && payload.autoSubmit && !unansweredQuestions.some((q) => q.required)) {
+            // If validation failed because async JS/Turbo reset contact/consent fields, refill once and retry Submit
+            const refilled = await ensureUnlockedStandardFields(
+              page,
+              payload,
+              pushStep,
+              'Återställde %d saknade kontaktuppgifter efter valideringsfel'
+            );
+            if (refilled > 0) {
+              const retried = await clickSubmitButtonOnPage(page, pushStep);
+              if (retried) {
+                pageText = await page.evaluate(() => document.body?.innerText || '').catch(() => '');
+                if (CONFIRM_RX.test(pageText)) {
+                  confirmed = true;
+                  submitted = true;
+                  pushStep('Kvittens bekräftad på sidan');
+                } else {
+                  diag = await extractValidationErrorsAndSnapshot(page);
+                }
+              }
+            }
+          }
+          if (!confirmed) {
+            formSnapshot = diag.formSnapshot;
+            if (submitted && diag.errors.length) {
+              submitted = false;
+              error = 'Valideringsfel på sidan: ' + diag.errors.join(' | ');
+            }
           }
         }
 

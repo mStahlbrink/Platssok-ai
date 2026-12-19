@@ -1,4 +1,5 @@
 // Arbetsförmedlingen Official JobTech API Service
+import { haversineKm } from './geocoder.js';
 
 export const JOBTECH_SEARCH_API = 'https://jobsearch.api.jobtechdev.se/search';
 export const JOBTECH_TAXONOMY_FIELDS_API =
@@ -48,15 +49,30 @@ export function buildJobSearchParams({
   categories = [],
   published = 'all',
   remote = false,
+  position = null, // { lat, lon }
+  radiusKm = 0,
   limit = 100,
   offset = 0
 } = {}) {
   const params = new URLSearchParams();
   if (q && String(q).trim()) params.append('q', String(q).trim());
 
-  for (const r of regions || []) {
-    if (r) params.append('region', r);
+  const useRadius =
+    Number(radiusKm) > 0 &&
+    position &&
+    Number.isFinite(Number(position.lat)) &&
+    Number.isFinite(Number(position.lon));
+
+  if (useRadius) {
+    // Native JobTech GPS radius search (automatically includes nearby municipalities across county lines)
+    params.append('position', `${Number(position.lat).toFixed(5)},${Number(position.lon).toFixed(5)}`);
+    params.append('position.radius', String(Math.max(5, Math.min(200, Math.round(Number(radiusKm))))));
+  } else {
+    for (const r of regions || []) {
+      if (r) params.append('region', r);
+    }
   }
+
   for (const c of categories || []) {
     if (c) {
       params.append('occupation-field', LEGACY_CAT_MAP[c] || c);
@@ -133,12 +149,23 @@ export async function searchJobs(opts = {}) {
     throw new Error(`Arbetsförmedlingen API svarade med HTTP ${res.status}`);
   }
   const data = await res.json();
-  const hits = deduplicateJobs(data.hits || []).map((job) => ({
-    ...job,
-    _applyMeta: classifyApplicationMethod(job)
-  }));
+  const homePos = opts.homeCoords || opts.position || null;
+  const rawHits = Array.isArray(data.hits) ? data.hits : [];
+  const hits = deduplicateJobs(rawHits).map((job) => {
+    const coords = job.workplace_address?.coordinates;
+    // JobTech returns coordinates as [longitude, latitude]
+    const distanceKm =
+      homePos && Array.isArray(coords) && coords.length >= 2
+        ? haversineKm(homePos.lat, homePos.lon, coords[1], coords[0])
+        : null;
+    return {
+      ...job,
+      _applyMeta: classifyApplicationMethod(job),
+      _distanceKm: distanceKm
+    };
+  });
   const totalAds = data.total?.value ?? hits.length;
   const totalVacancies =
     data.positions ?? hits.reduce((sum, j) => sum + (j.number_of_vacancies || 1), 0);
-  return { hits, totalAds, totalVacancies };
+  return { hits, rawFetchedCount: rawHits.length, totalAds, totalVacancies };
 }

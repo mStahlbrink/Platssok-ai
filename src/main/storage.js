@@ -88,15 +88,24 @@ export const DEFAULT_SETTINGS = {
   showBrowser: false,
   autoReportIssues: true,
   issueInboxDir: '',
+  homeCoords: null, // { query, lat, lon, label }
+  hiddenJobIds: [],
+  blockedEmployers: [],
+  savedSearches: [],
+  seenRadarJobIds: [],
+  lastRadarScanAt: null,
   autoConfig: {
     q: '',
     region: DEFAULT_REGION_ID,
     cat: '',
+    radiusKm: 0,
     published: 'all',
     limit: 5,
     delay: 4,
     realistic: true,
-    skipApplied: true
+    skipApplied: true,
+    useAiGate: true,
+    minMatchScore: 70
   },
   windowBounds: null
 };
@@ -231,8 +240,92 @@ export class DesktopStorage {
         ...((settings && settings.autoConfig) || {})
       }
     };
+    if (!Array.isArray(merged.hiddenJobIds)) merged.hiddenJobIds = [];
+    if (!Array.isArray(merged.blockedEmployers)) merged.blockedEmployers = [];
+    if (!Array.isArray(merged.savedSearches)) merged.savedSearches = [];
+    if (!Array.isArray(merged.seenRadarJobIds)) merged.seenRadarJobIds = [];
+    merged.hiddenJobIds = merged.hiddenJobIds.slice(0, 1000);
+    merged.seenRadarJobIds = merged.seenRadarJobIds.slice(0, 2000);
     writeJsonAtomic(this.settingsFile, merged);
     return merged;
+  }
+
+  hideJob(jobId) {
+    const s = this.loadSettings();
+    const id = String(jobId || '').trim();
+    if (!id) return s;
+    const set = new Set(s.hiddenJobIds || []);
+    set.add(id);
+    return this.saveSettings({ hiddenJobIds: [...set] });
+  }
+
+  unhideJob(jobId) {
+    const s = this.loadSettings();
+    return this.saveSettings({
+      hiddenJobIds: (s.hiddenJobIds || []).filter((x) => x !== jobId)
+    });
+  }
+
+  blockEmployer(employerName) {
+    const clean = String(employerName || '').trim();
+    if (!clean) return this.loadSettings();
+    const s = this.loadSettings();
+    const exists = (s.blockedEmployers || []).some((e) => e.toLowerCase() === clean.toLowerCase());
+    if (exists) return s;
+    return this.saveSettings({ blockedEmployers: [clean, ...(s.blockedEmployers || [])] });
+  }
+
+  unblockEmployer(employerName) {
+    const clean = String(employerName || '').trim().toLowerCase();
+    const s = this.loadSettings();
+    return this.saveSettings({
+      blockedEmployers: (s.blockedEmployers || []).filter((e) => e.toLowerCase() !== clean)
+    });
+  }
+
+  saveSearchPreset(preset) {
+    const s = this.loadSettings();
+    const list = Array.isArray(s.savedSearches) ? [...s.savedSearches] : [];
+    const cleanPreset = {
+      id: preset.id || `preset_${Date.now().toString(36)}`,
+      name: String(preset.name || 'Sparad sökning').trim().slice(0, 60),
+      q: String(preset.q || ''),
+      regions: Array.isArray(preset.regions) ? preset.regions : [],
+      categories: Array.isArray(preset.categories) ? preset.categories : [],
+      radiusKm: Number(preset.radiusKm) || 0,
+      published: String(preset.published || 'all'),
+      remote: !!preset.remote,
+      realisticOnly: preset.realisticOnly !== false
+    };
+    const idx = list.findIndex((p) => p.id === cleanPreset.id || p.name.toLowerCase() === cleanPreset.name.toLowerCase());
+    if (idx >= 0) list[idx] = cleanPreset;
+    else list.unshift(cleanPreset);
+    return this.saveSettings({ savedSearches: list.slice(0, 20) });
+  }
+
+  deleteSearchPreset(presetId) {
+    const s = this.loadSettings();
+    return this.saveSettings({
+      savedSearches: (s.savedSearches || []).filter((p) => p.id !== presetId)
+    });
+  }
+
+  markRadarJobsSeen(jobIds = []) {
+    const s = this.loadSettings();
+    const set = new Set([...(jobIds || []).map(String), ...(s.seenRadarJobIds || [])]);
+    return this.saveSettings({
+      seenRadarJobIds: [...set].slice(0, 2000),
+      lastRadarScanAt: new Date().toISOString()
+    });
+  }
+
+  isJobBlockedOrHidden(job, settingsOverride = null) {
+    if (!job) return true;
+    const s = settingsOverride || this.loadSettings();
+    if ((s.hiddenJobIds || []).includes(String(job.id))) return true;
+    const emp = String(job.employer?.name || '').trim().toLowerCase();
+    if (emp && (s.blockedEmployers || []).some((b) => b.toLowerCase() === emp)) return true;
+    return false;
   }
 
   loadAppliedJobs() {

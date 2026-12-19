@@ -40,6 +40,11 @@
               <span data-icon="search"></span>
               <span>Sök jobb</span>
             </button>
+            <button type="button" class="nav-item" data-view="radar">
+              <span data-icon="radar"></span>
+              <span>Jobb-radar</span>
+              <span id="nav-radar-count" class="nav-badge nav-badge-new hidden">0</span>
+            </button>
             <button type="button" class="nav-item" data-view="agent">
               <span data-icon="sparkles"></span>
               <span>AI Matchning</span>
@@ -120,6 +125,15 @@
                 <div id="region-dropdown-menu" class="dropdown-menu hidden"></div>
               </div>
 
+              <select id="search-radius" class="select" aria-label="GPS-radie från din ort" title="Sök inom GPS-radie runt din hemort (korsar länsgränser automatiskt)">
+                <option value="0" selected>Län (ingen radie)</option>
+                <option value="20">Inom 20 km</option>
+                <option value="35">Inom 35 km</option>
+                <option value="50">Inom 50 km</option>
+                <option value="80">Inom 80 km</option>
+                <option value="120">Inom 120 km</option>
+              </select>
+
               <div class="dropdown-wrap">
                 <button type="button" id="cat-dropdown-btn" class="dropdown-trigger">
                   <span id="cat-dropdown-label">Alla yrkesområden</span>
@@ -153,7 +167,22 @@
                 </label>
                 <div id="active-chips" class="chips-row"></div>
               </div>
-              <button type="button" id="search-reset-btn" class="btn btn-ghost btn-xs">Rensa filter</button>
+              <div class="row" style="gap: 6px;">
+                <button type="button" id="save-preset-toggle-btn" class="btn btn-accent-soft btn-xs">
+                  <span data-icon="bookmark" data-size="13"></span>
+                  Spara sökning
+                </button>
+                <button type="button" id="search-reset-btn" class="btn btn-ghost btn-xs">Rensa filter</button>
+              </div>
+            </div>
+
+            <div id="presets-bar" class="presets-row">
+              <div id="preset-save-form" class="preset-save-inline hidden">
+                <input type="text" id="preset-name-input" class="input" style="width: 210px; padding: 4.5px 9px; font-size: 12px;" placeholder="Namn på sökning (t.ex. Butik 50km)">
+                <button type="button" id="preset-save-confirm-btn" class="btn btn-success btn-xs">Spara</button>
+                <button type="button" id="preset-save-cancel-btn" class="btn btn-ghost btn-xs">Avbryt</button>
+              </div>
+              <div id="saved-presets-list" class="presets-pills"></div>
             </div>
           </div>
 
@@ -166,6 +195,39 @@
               <div id="job-list" class="job-feed-list"></div>
             </div>
             <div id="job-detail" class="job-detail-col"></div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 1B: JOBB-RADAR (24H) ==================== -->
+        <section id="view-radar" class="view-panel">
+          <div class="view-scroll">
+            <div class="stack" style="max-width: 1120px; margin: 0 auto;">
+              <div class="card">
+                <div class="card-header" style="margin-bottom: 10px;">
+                  <div>
+                    <h2 class="card-title">Jobb-radar (Senaste 24 timmarna)</h2>
+                    <p class="card-subtitle">Bevakar dina sparade sökningar (eller standardfilter) automatiskt vid start och var 6:e timme — visar bara helt nya, realistiska jobb du inte sökt än.</p>
+                  </div>
+                  <div class="row">
+                    <button type="button" id="radar-mark-seen-btn" class="btn btn-secondary btn-sm">
+                      <span data-icon="check"></span>
+                      Markera alla sedda
+                    </button>
+                    <button type="button" id="radar-send-batch-btn" class="btn btn-accent-soft btn-sm">
+                      <span data-icon="zap"></span>
+                      Skicka webbjobb till Auto-Ansökan
+                    </button>
+                    <button type="button" id="radar-scan-btn" class="btn btn-primary btn-sm">
+                      <span data-icon="radar"></span>
+                      Skanna nya jobb nu
+                    </button>
+                  </div>
+                </div>
+                <div id="radar-status" style="font-size: 12.5px; color: var(--text-secondary);">Startar bevakning...</div>
+              </div>
+
+              <div id="radar-results" class="grid-2"></div>
+            </div>
           </div>
         </section>
 
@@ -185,7 +247,7 @@
                   </button>
                 </div>
 
-                <div class="grid-3">
+                <div class="grid-4">
                   <div>
                     <label for="agent-q" class="field-label">Fokus / önskat arbete (valfritt)</label>
                     <input type="text" id="agent-q" class="input" placeholder="T.ex. butik, kundservice, lager, hotell...">
@@ -193,6 +255,17 @@
                   <div>
                     <label for="agent-region" class="field-label">Region / Län</label>
                     <select id="agent-region" class="select"></select>
+                  </div>
+                  <div>
+                    <label for="agent-radius" class="field-label">GPS-radie (korsar län)</label>
+                    <select id="agent-radius" class="select">
+                      <option value="0" selected>Använd län</option>
+                      <option value="20">Inom 20 km</option>
+                      <option value="35">Inom 35 km</option>
+                      <option value="50">Inom 50 km</option>
+                      <option value="80">Inom 80 km</option>
+                      <option value="120">Inom 120 km</option>
+                    </select>
                   </div>
                   <div>
                     <label for="agent-days" class="field-label">Tidsperiod</label>
@@ -226,7 +299,7 @@
                   </button>
                 </div>
 
-                <div class="grid-4" style="margin-bottom: 12px;">
+                <div class="grid-5" style="margin-bottom: 12px;">
                   <div>
                     <label for="auto-q" class="field-label">Sökord / yrke</label>
                     <input type="text" id="auto-q" class="input" placeholder="T.ex. butik, service, lager...">
@@ -234,6 +307,17 @@
                   <div>
                     <label for="auto-region" class="field-label">Region / Län</label>
                     <select id="auto-region" class="select"></select>
+                  </div>
+                  <div>
+                    <label for="auto-radius" class="field-label">GPS-radie</label>
+                    <select id="auto-radius" class="select">
+                      <option value="0" selected>Använd län</option>
+                      <option value="20">Inom 20 km</option>
+                      <option value="35">Inom 35 km</option>
+                      <option value="50">Inom 50 km</option>
+                      <option value="80">Inom 80 km</option>
+                      <option value="120">Inom 120 km</option>
+                    </select>
                   </div>
                   <div>
                     <label for="auto-cat" class="field-label">Yrkesområde</label>
@@ -245,11 +329,12 @@
                       <option value="all">Alla aktiva annonser</option>
                       <option value="30">Senaste 30 dagarna</option>
                       <option value="7">Senaste 7 dagarna</option>
+                      <option value="1">Senaste 24 timmarna</option>
                     </select>
                   </div>
                 </div>
 
-                <div class="grid-3" style="margin-bottom: 16px; align-items: end;">
+                <div class="grid-4" style="margin-bottom: 16px; align-items: end;">
                   <div>
                     <label for="auto-limit" class="field-label">Antal jobb per körning (1–20)</label>
                     <input type="number" id="auto-limit" class="input" min="1" max="20" value="5">
@@ -258,14 +343,22 @@
                     <label for="auto-delay" class="field-label">Paus mellan jobb (sekunder)</label>
                     <input type="number" id="auto-delay" class="input" min="1" max="30" value="4">
                   </div>
-                  <div class="stack" style="gap: 7px; padding-bottom: 4px;">
+                  <div>
+                    <label for="auto-min-score" class="field-label">AI Match-gräns (30–95%)</label>
+                    <input type="number" id="auto-min-score" class="input" min="30" max="95" value="70">
+                  </div>
+                  <div class="stack" style="gap: 6px; padding-bottom: 2px;">
+                    <label class="checkbox-label">
+                      <input type="checkbox" id="auto-ai-gate">
+                      <span>AI Match-spärr (betygsätt kön först)</span>
+                    </label>
                     <label class="checkbox-label">
                       <input type="checkbox" id="auto-realistic" checked>
                       <span>Endast realistiska jobb (mitt CV)</span>
                     </label>
                     <label class="checkbox-label">
                       <input type="checkbox" id="auto-skip-applied" checked>
-                      <span>Hoppa över redan sökta &amp; rena e-postjobb</span>
+                      <span>Hoppa över redan sökta &amp; e-postjobb</span>
                     </label>
                   </div>
                 </div>
@@ -659,6 +752,19 @@
                   </div>
                   <div id="qa-list" class="stack" style="gap: 7px;"></div>
                 </div>
+
+                <div class="card stack">
+                  <div class="row-between">
+                    <div>
+                      <h3 class="card-title">Dolda jobb &amp; Blockerade arbetsgivare</h3>
+                      <p class="card-subtitle">Blockerade arbetsgivare och dolda annonser göms automatiskt i Sök jobb, Jobb-radar, AI Matchning och Auto-Ansökan.</p>
+                    </div>
+                    <button type="button" id="clear-hidden-jobs-btn" class="btn btn-ghost btn-xs">
+                      Återställ dolda jobb (<span id="hidden-jobs-count">0</span>)
+                    </button>
+                  </div>
+                  <div id="blocked-employers-list" class="chips-row"></div>
+                </div>
               </div>
 
               <!-- Sub-tab 4: Engine & Backup -->
@@ -666,8 +772,8 @@
                 <div class="card stack">
                   <div class="card-header" style="margin-bottom: 0;">
                     <div>
-                      <h2 class="card-title">Inbyggd Auto-Apply Motor v4.0</h2>
-                      <p class="card-subtitle">Körs direkt inuti skrivbordsappen — inga separata .bat-filer eller kommandofönster behövs längre.</p>
+                      <h2 class="card-title">Inbyggd Auto-Apply Motor v4.5</h2>
+                      <p class="card-subtitle">Stöder flerstegsformulär (Varbi/ReachMee/Workday), Teamtailor, Hybrid Gemini-lösare och interaktiv handover.</p>
                     </div>
                     <span id="engine-settings-badge" class="badge badge-neutral">Kontrollerar...</span>
                   </div>
@@ -826,6 +932,22 @@
           <button type="button" id="ai-cancel-bot-btn" class="btn btn-danger btn-sm hidden">
             <span data-icon="stop"></span>
             Avbryt bot
+          </button>
+          <button type="button" id="ai-email-draft-btn" class="btn btn-success btn-sm hidden">
+            <span data-icon="mail"></span>
+            Öppna .eml-utkast (med CV)
+          </button>
+          <button type="button" id="ai-gmail-btn" class="btn btn-accent-soft btn-sm hidden">
+            <span data-icon="external"></span>
+            Öppna i Gmail
+          </button>
+          <button type="button" id="ai-reveal-cv-btn" class="btn btn-secondary btn-sm hidden">
+            <span data-icon="folder"></span>
+            Visa CV-fil
+          </button>
+          <button type="button" id="ai-handover-btn" class="btn btn-secondary btn-sm" title="Förifyller formuläret i ett synligt fönster utan tidsgräns så du kan granska, lösa BankID/CAPTCHA och klicka Skicka själv">
+            <span data-icon="hand"></span>
+            Fyll i &amp; låt mig slutföra
           </button>
           <button type="button" id="ai-send-visible-btn" class="btn btn-accent-soft btn-sm">
             <span data-icon="eye"></span>

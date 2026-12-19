@@ -59,8 +59,8 @@ export function resolveDefaultInboxDir({ rootDir, documentsDir, userDataDir, isP
   return path.join(userDataDir, 'issue-reports');
 }
 
-export function shouldAutoReportFailure({ status, requiresManual, cancelled }) {
-  if (cancelled) return false;
+export function shouldAutoReportFailure({ status, requiresManual, cancelled, handoverCompleted }) {
+  if (cancelled || handoverCompleted) return false;
   if (requiresManual || status === 'manual') return false;
   return status === 'failed';
 }
