@@ -17,7 +17,7 @@ import { execFile } from 'node:child_process';
 import { chromium } from 'playwright';
 import { createFormattedPdfBuffer } from './pdf-generator.js';
 
-export const ENGINE_VERSION = '4.1';
+export const ENGINE_VERSION = '4.2';
 const JOB_TIMEOUT_MS = 60000;
 
 export function makeShortName(fullName) {
@@ -434,9 +434,9 @@ async function fillSelectsDeterministic(frame, payload, pushStep) {
 
 // Extracts ALL still-unanswered questions in a frame (multi-option radios, multi-select checkbox groups,
 // unfilled dropdowns, and empty required short text/number inputs) and tags them with deterministic DOM ids.
-async function extractUnansweredQuestionsInFrame(frame, frameIdx) {
+async function extractUnansweredQuestionsInFrame(frame, frameIdx, passIdx = 0) {
   return frame
-    .evaluate((fIdx) => {
+    .evaluate(({ fIdx, pIdx }) => {
       const isVisible = (el) => {
         if (!el) return false;
         const style = window.getComputedStyle(el);
@@ -445,16 +445,42 @@ async function extractUnansweredQuestionsInFrame(frame, frameIdx) {
         return rect.width > 0 || rect.height > 0;
       };
 
+      const isPointerLocked = (el) => {
+        let cur = el;
+        while (cur && cur !== document.body) {
+          const st = window.getComputedStyle(cur);
+          if (st.pointerEvents === 'none') return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      };
+
+      const findQuestionContainer = (el) => {
+        // Always check semantic <fieldset> and explicit .question wrapper FIRST (e.g. Teamtailor)
+        // before falling back to generic inner divs!
+        return (
+          el.closest('fieldset') ||
+          el.closest('.question, [data-question-type], [data-question-id], [role="radiogroup"], [role="group"], .form-group') ||
+          el.closest('div[class*="question" i], div[class*="field" i]') ||
+          el.parentElement?.parentElement
+        );
+      };
+
       const cleanText = (s) => String(s || '').replace(/\s+/g, ' ').trim();
 
       const extractHeading = (container, optionLabels) => {
         if (!container) return '';
-        const headingEl = container.querySelector(
-          'legend, h1, h2, h3, h4, h5, label.question-title, [class*="question" i] > label, [class*="label" i], p'
+        const optionSet = new Set(optionLabels.map((o) => cleanText(o).toLowerCase()));
+        // Prefer semantic <legend> or top-level label/heading that is NOT one of the option labels
+        const candidates = container.querySelectorAll(
+          'legend, h1, h2, h3, h4, h5, label.question-title, [class*="question" i] > label, :scope > label, :scope > div > label, p'
         );
-        if (headingEl) {
-          const t = cleanText(headingEl.innerText || headingEl.textContent);
-          if (t && t.length >= 4 && !optionLabels.includes(t)) return t.slice(0, 260);
+        for (const el of candidates) {
+          if (el.closest('.choice-input-wrapper')) continue;
+          const t = cleanText(el.innerText || el.textContent).replace(/\bobligatoriskt\b/gi, '').trim();
+          if (t && t.length >= 5 && !optionSet.has(t.toLowerCase())) {
+            return t.slice(0, 260);
+          }
         }
         let raw = cleanText(container.innerText || '');
         for (const opt of optionLabels) {
@@ -462,7 +488,7 @@ async function extractUnansweredQuestionsInFrame(frame, frameIdx) {
             raw = raw.split(opt).join(' ');
           }
         }
-        raw = raw.replace(/\bmåste anges\b/gi, '').replace(/\s+/g, ' ').trim();
+        raw = raw.replace(/\b(måste anges|obligatoriskt)\b/gi, '').replace(/\s+/g, ' ').trim();
         return raw.slice(0, 260);
       };
 
@@ -483,9 +509,10 @@ async function extractUnansweredQuestionsInFrame(frame, frameIdx) {
       for (const r of document.querySelectorAll('input[type="radio"]')) {
         const lbl = (r.id && document.querySelector(`label[for="${CSS.escape(r.id)}"]`)) || r.closest('label') || r.parentElement;
         if (!isVisible(r) && !isVisible(lbl)) continue;
+        if (isPointerLocked(r)) continue; // Wait until Teamtailor unlocks gated section!
         const key =
           r.name ||
-          r.closest('fieldset, [role="radiogroup"], [data-question-id], .question, .form-group')?.dataset?.questionId ||
+          findQuestionContainer(r)?.id ||
           `anon_r_${anonRadio++}`;
         if (!radioMap.has(key)) radioMap.set(key, []);
         radioMap.get(key).push(r);
@@ -493,11 +520,9 @@ async function extractUnansweredQuestionsInFrame(frame, frameIdx) {
 
       for (const [, radios] of radioMap.entries()) {
         if (radios.some((r) => r.checked)) continue;
-        const container =
-          radios[0].closest('fieldset, [role="radiogroup"], .question, .form-group, [data-controller], div[class*="question" i], div[class*="field" i]') ||
-          radios[0].parentElement?.parentElement;
+        const container = findQuestionContainer(radios[0]);
 
-        const qid = `f${fIdx}_q${qCounter++}`;
+        const qid = `p${pIdx}_f${fIdx}_q${qCounter++}`;
         if (container) container.setAttribute('data-platssok-qbox', qid);
 
         const options = [];
@@ -505,6 +530,7 @@ async function extractUnansweredQuestionsInFrame(frame, frameIdx) {
           const lblEl =
             (r.id && document.querySelector(`label[for="${CSS.escape(r.id)}"]`)) ||
             r.closest('label') ||
+            r.closest('.choice-input-wrapper') ||
             r.parentElement;
           const labelTxt = cleanText(lblEl?.innerText || r.getAttribute('aria-label') || r.value || '');
           r.setAttribute('data-platssok-qid', qid);
@@ -529,7 +555,7 @@ async function extractUnansweredQuestionsInFrame(frame, frameIdx) {
 
       // 2. Custom button radiogroups (Teamtailor/React toggle pills without native <input type="radio">)
       for (const grp of document.querySelectorAll('[role="radiogroup"], [data-question-type="boolean"], [data-question-type="alternatives"]')) {
-        if (!isVisible(grp) || grp.querySelector('input[type="radio"]') || grp.querySelector('input[type="checkbox"]')) continue;
+        if (!isVisible(grp) || isPointerLocked(grp) || grp.querySelector('input[type="radio"]') || grp.querySelector('input[type="checkbox"]')) continue;
         const btns = Array.from(grp.querySelectorAll('button, [role="radio"]')).filter((b) => isVisible(b));
         if (btns.length < 2) continue;
         const alreadySelected = btns.some(
@@ -541,7 +567,7 @@ async function extractUnansweredQuestionsInFrame(frame, frameIdx) {
         );
         if (alreadySelected) continue;
 
-        const qid = `f${fIdx}_q${qCounter++}`;
+        const qid = `p${pIdx}_f${fIdx}_q${qCounter++}`;
         grp.setAttribute('data-platssok-qbox', qid);
         const options = [];
         btns.forEach((b, idx) => {
@@ -561,31 +587,40 @@ async function extractUnansweredQuestionsInFrame(frame, frameIdx) {
       // 3. Multi-select checkbox groups (e.g., "Vilken period har du möjlighet att arbeta?" -> 3 checkboxes)
       const cbContainers = new Map();
       for (const cb of document.querySelectorAll('input[type="checkbox"]')) {
-        const lbl = (cb.id && document.querySelector(`label[for="${CSS.escape(cb.id)}"]`)) || cb.closest('label') || cb.parentElement;
+        const lbl =
+          (cb.id && document.querySelector(`label[for="${CSS.escape(cb.id)}"]`)) ||
+          cb.closest('label') ||
+          cb.closest('.choice-input-wrapper') ||
+          cb.parentElement;
         if (!isVisible(cb) && !isVisible(lbl)) continue;
+        if (isPointerLocked(cb)) continue;
         const ctx = cleanText(lbl?.innerText || '').toLowerCase();
-        if (/gdpr|samtycke|integritet|villkor|godkänn|privacy|terms|consent|personuppgift|nyhetsbrev|newsletter/i.test(ctx)) {
+        const cbName = (cb.name || cb.id || '').toLowerCase();
+        if (
+          /consent|gdpr|samtycke|integritet|villkor|godkänn|privacy|terms|personuppgift|nyhetsbrev|newsletter|future_jobs|strictly_necessary|analytics/i.test(
+            `${ctx} ${cbName}`
+          )
+        ) {
           continue;
         }
-        const container =
-          cb.closest('fieldset, [role="group"], .question, .form-group, [data-controller], div[class*="question" i], div[class*="checkbox" i][class*="group" i]') ||
-          cb.parentElement?.parentElement?.parentElement;
+        const container = findQuestionContainer(cb);
         if (!container) continue;
         if (!cbContainers.has(container)) cbContainers.set(container, []);
         cbContainers.get(container).push(cb);
       }
 
       for (const [container, cbs] of cbContainers.entries()) {
-        if (cbs.length < 2) continue; // Single standalone checkbox isn't a multi-select question group
+        if (cbs.length < 2) continue;
         if (cbs.some((cb) => cb.checked)) continue;
 
-        const qid = `f${fIdx}_q${qCounter++}`;
+        const qid = `p${pIdx}_f${fIdx}_q${qCounter++}`;
         container.setAttribute('data-platssok-qbox', qid);
         const options = [];
         cbs.forEach((cb, idx) => {
           const lblEl =
             (cb.id && document.querySelector(`label[for="${CSS.escape(cb.id)}"]`)) ||
             cb.closest('label') ||
+            cb.closest('.choice-input-wrapper') ||
             cb.parentElement;
           cb.setAttribute('data-platssok-qid', qid);
           cb.setAttribute('data-platssok-opt', String(idx));
@@ -609,7 +644,7 @@ async function extractUnansweredQuestionsInFrame(frame, frameIdx) {
 
       // 4. Unfilled visible <select> dropdowns
       for (const sel of document.querySelectorAll('select')) {
-        if (!isVisible(sel)) continue;
+        if (!isVisible(sel) || isPointerLocked(sel)) continue;
         const curOpt = sel.options[sel.selectedIndex];
         const curVal = (sel.value || '').trim();
         const curTxt = cleanText(curOpt?.textContent || '').toLowerCase();
@@ -623,8 +658,8 @@ async function extractUnansweredQuestionsInFrame(frame, frameIdx) {
           .filter((o) => o.value && !/^(välj|select|choose|--)/i.test(o.text));
         if (!realOpts.length) continue;
 
-        const container = sel.closest('fieldset, .question, .form-group, div[class*="field" i]') || sel.parentElement;
-        const qid = `f${fIdx}_q${qCounter++}`;
+        const container = findQuestionContainer(sel);
+        const qid = `p${pIdx}_f${fIdx}_q${qCounter++}`;
         sel.setAttribute('data-platssok-qid', qid);
         if (container) container.setAttribute('data-platssok-qbox', qid);
 
@@ -641,27 +676,29 @@ async function extractUnansweredQuestionsInFrame(frame, frameIdx) {
         });
       }
 
-      // 5. Empty required screening text/number inputs (excluding standard profile fields)
-      const standardFieldRx = /first|last|förnamn|efternamn|email|e-post|mail|phone|telefon|city|ort|zip|postnummer|address|adress|linkedin|website|url|password|lösenord|personnummer/i;
-      for (const inp of document.querySelectorAll('input[type="text"], input[type="number"], input:not([type])')) {
-        if (!isVisible(inp) || (inp.value || '').trim()) continue;
+      // 5. Empty required screening text, number, AND screening textarea fields (NOT cover letter!)
+      const standardFieldRx = /first|last|förnamn|efternamn|email|e-post|mail|phone|telefon|city|ort|zip|postnummer|address|adress|linkedin|website|url|password|lösenord|personnummer|cover_letter|cover-letter|personligt brev/i;
+      for (const inp of document.querySelectorAll('input[type="text"], input[type="number"], input:not([type]), textarea')) {
+        if (!isVisible(inp) || isPointerLocked(inp) || (inp.value || '').trim()) continue;
         const meta = `${inp.name || ''} ${inp.id || ''} ${inp.placeholder || ''} ${inp.getAttribute('aria-label') || ''}`;
         if (standardFieldRx.test(meta)) continue;
-        const container = inp.closest('fieldset, .question, .form-group, div[class*="field" i]') || inp.parentElement;
+        const container = findQuestionContainer(inp);
         const req = looksRequired(container, [inp]);
         if (!req) continue;
 
         const lbl = (inp.id && document.querySelector(`label[for="${CSS.escape(inp.id)}"]`)) || null;
-        const qText = cleanText(lbl?.innerText || inp.getAttribute('aria-label') || inp.placeholder || extractHeading(container, []));
+        const qText = cleanText(lbl?.innerText || inp.getAttribute('aria-label') || inp.placeholder || extractHeading(container, []))
+          .replace(/\bobligatoriskt\b/gi, '')
+          .trim();
         if (!qText || standardFieldRx.test(qText)) continue;
 
-        const qid = `f${fIdx}_q${qCounter++}`;
+        const qid = `p${pIdx}_f${fIdx}_q${qCounter++}`;
         inp.setAttribute('data-platssok-qid', qid);
         if (container) container.setAttribute('data-platssok-qbox', qid);
 
         questions.push({
           id: qid,
-          type: inp.type === 'number' ? 'number' : 'text',
+          type: inp.tagName === 'TEXTAREA' ? 'textarea' : inp.type === 'number' ? 'number' : 'text',
           required: true,
           question: qText,
           options: []
@@ -669,7 +706,7 @@ async function extractUnansweredQuestionsInFrame(frame, frameIdx) {
       }
 
       return questions;
-    }, frameIdx)
+    }, { fIdx: frameIdx, pIdx: passIdx })
     .catch(() => []);
 }
 
@@ -720,10 +757,13 @@ async function applyOptionAnswersInFrame(frame, actions) {
               applied++;
             }
           }
-        } else if ((act.type === 'text' || act.type === 'number') && act.textValue) {
+        } else if ((act.type === 'text' || act.type === 'number' || act.type === 'textarea') && act.textValue) {
           const inp = document.querySelector(`[data-platssok-qid="${act.id}"]`);
           if (inp && !inp.value) {
-            const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+            const proto =
+              inp.tagName === 'TEXTAREA'
+                ? Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')
+                : Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
             if (proto?.set) proto.set.call(inp, act.textValue);
             else inp.value = act.textValue;
             inp.dispatchEvent(new Event('input', { bubbles: true }));
@@ -856,32 +896,78 @@ async function fillStandardFieldsInFrame(frame, payload, files, pushStep) {
       .catch(() => {});
   }
 
-  const ta = frame.locator('textarea').first();
-  if (payload.coverLetter && (await ta.isVisible().catch(() => false))) {
-    const cur = await ta.inputValue({ timeout: 1500 }).catch(() => '');
-    if (!cur) {
-      await ta.fill(payload.coverLetter, { timeout: 3000 }).catch(() => {});
+  // Fill ONLY the actual cover-letter textarea (never overwrite screening question textareas like "Beskriv vad service betyder...")
+  if (payload.coverLetter) {
+    const coverFilled = await frame
+      .evaluate((letter) => {
+        const isLocked = (el) => {
+          let cur = el;
+          while (cur && cur !== document.body) {
+            if (window.getComputedStyle(cur).pointerEvents === 'none') return true;
+            cur = cur.parentElement;
+          }
+          return false;
+        };
+        const all = Array.from(document.querySelectorAll('textarea')).filter((t) => {
+          const r = t.getBoundingClientRect();
+          return (r.width > 0 || r.height > 0) && !isLocked(t) && !(t.value || '').trim();
+        });
+        if (!all.length) return false;
+        const isCoverMeta = (t) => {
+          const parentTxt = (t.parentElement?.innerText || '').slice(0, 120);
+          const meta = `${t.name || ''} ${t.id || ''} ${t.placeholder || ''} ${t.getAttribute('aria-label') || ''} ${parentTxt}`.toLowerCase();
+          return /cover[_-]?letter|personligt brev|motivering|\bbrev\b|presentation/i.test(meta);
+        };
+        let target = all.find(isCoverMeta);
+        if (!target && all.length === 1 && !all[0].closest('.question') && !/answers_attributes/i.test(all[0].name || '')) {
+          target = all[0];
+        }
+        if (!target) return false;
+        const proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
+        if (proto?.set) proto.set.call(target, letter);
+        else target.value = letter;
+        target.dispatchEvent(new Event('input', { bubbles: true }));
+        target.dispatchEvent(new Event('change', { bubbles: true }));
+        target.dispatchEvent(new Event('blur', { bubbles: true }));
+        return true;
+      }, payload.coverLetter)
+      .catch(() => false);
+    if (coverFilled) {
       filledFields++;
       pushStep('Fyllde i personligt brev i textfält');
     }
   }
 
-  // Enhanced file upload matching: checks id, name, aria-label, AND container label text
+  // Enhanced file upload matching: checks id, name, aria-label, container label, and avoids duplicating CV into "Övriga dokument"
   const fileInputs = frame.locator('input[type="file"]');
   const fileCount = Math.min(4, await fileInputs.count().catch(() => 0));
+  let uploadedCv = false;
+  let uploadedLetter = false;
   for (let i = 0; i < fileCount; i++) {
     const fi = fileInputs.nth(i);
     const meta = await fi
       .evaluate((el) => {
         const lbl = el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`)?.innerText || '' : '';
-        const parentTxt = (el.closest('label, .form-group, .field, section, div')?.innerText || '').slice(0, 140);
+        const parentTxt = (el.closest('label, .form-group, .field, section, div.mb-24, div')?.parentElement?.innerText || '').slice(0, 160);
         return `${el.name || ''} ${el.id || ''} ${el.getAttribute('aria-label') || ''} ${lbl} ${parentTxt}`.toLowerCase();
       })
       .catch(() => '');
 
-    const wantsLetter = /brev|cover|letter|motivering/i.test(meta) && !/\bcv\b|resume|merit/i.test(meta);
-    const targetFile = wantsLetter && fs.existsSync(files.letterPath) ? files.letterPath : files.cvPath;
-    if (fs.existsSync(targetFile)) {
+    const isExplicitCv = /\bcv\b|resume|merit/i.test(meta) && !/övriga|additional|other|brev|cover|letter/i.test(meta);
+    const wantsLetter =
+      /brev|cover|letter|motivering|övriga dokument|additional|other document/i.test(meta) ||
+      (uploadedCv && !isExplicitCv);
+
+    let targetFile = '';
+    if (wantsLetter && !uploadedLetter && fs.existsSync(files.letterPath)) {
+      targetFile = files.letterPath;
+      uploadedLetter = true;
+    } else if (!uploadedCv && fs.existsSync(files.cvPath)) {
+      targetFile = files.cvPath;
+      uploadedCv = true;
+    }
+
+    if (targetFile) {
       await fi.setInputFiles(targetFile, { timeout: 4000 }).catch(() => {});
       filledFields++;
       pushStep(`Laddade upp ${path.basename(targetFile)}`);
@@ -892,27 +978,57 @@ async function fillStandardFieldsInFrame(frame, payload, files, pushStep) {
   await frame.waitForTimeout(350).catch(() => {});
   await fillSelectsDeterministic(frame, payload, pushStep);
 
-  // Check required / GDPR / consent checkboxes
-  const checkboxes = frame.locator('input[type="checkbox"]');
-  const cbCount = Math.min(25, await checkboxes.count().catch(() => 0));
-  for (let i = 0; i < cbCount; i++) {
-    const cb = checkboxes.nth(i);
-    if (await cb.isChecked({ timeout: 1000 }).catch(() => false)) continue;
-    const req = (await cb.getAttribute('required', { timeout: 1000 }).catch(() => null)) !== null;
-    const ctx = await cb
-      .evaluate((el) => (el.closest('label, div, li')?.innerText || '').toLowerCase())
-      .catch(() => '');
-    if (req || /gdpr|samtycke|integritet|villkor|godkänn|privacy|terms|consent|personuppgift/i.test(ctx)) {
-      await cb
-        .check({ force: true, timeout: 2000 })
-        .catch(() => cb.click({ force: true, timeout: 2000 }).catch(() => {}));
-    }
-  }
+  await checkConsentCheckboxesInFrame(frame, pushStep);
 
   return filledFields;
 }
 
-async function solveAllScreeningQuestionsHybrid(page, payload, pushStep, unansweredOut) {
+async function checkConsentCheckboxesInFrame(frame, pushStep) {
+  if (isTrackerFrameUrl(frame.url())) return 0;
+  const checkedNow = await frame
+    .evaluate(() => {
+      const isLocked = (el) => {
+        let cur = el;
+        while (cur && cur !== document.body) {
+          if (window.getComputedStyle(cur).pointerEvents === 'none') return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      };
+      let count = 0;
+      for (const cb of document.querySelectorAll('input[type="checkbox"]')) {
+        if (cb.checked || isLocked(cb)) continue;
+        const r = cb.getBoundingClientRect();
+        if (r.width === 0 && r.height === 0) continue;
+        const idName = `${cb.id || ''} ${cb.name || ''}`.toLowerCase();
+        // Never auto-check optional marketing / future-jobs / cookie toggles
+        if (/future_jobs|marketing|newsletter|nyhetsbrev|strictly_necessary|analytics/i.test(idName)) continue;
+        const ctx = (
+          cb.closest('label, div, li')?.innerText ||
+          cb.parentElement?.parentElement?.innerText ||
+          ''
+        ).toLowerCase();
+        const isReq = cb.required || cb.getAttribute('aria-required') === 'true' || /\bobligatoriskt\b|\*/.test(ctx);
+        const isPrivacy =
+          /gdpr|samtycke|integritet|villkor|godkänn|privacy|terms|consent|personuppgift/i.test(`${idName} ${ctx}`);
+        if (isPrivacy && (isReq || /consent_given/i.test(idName) || !/framtida|erbjudanden|future/i.test(ctx))) {
+          cb.click();
+          if (!cb.checked) {
+            cb.checked = true;
+            cb.dispatchEvent(new Event('input', { bubbles: true }));
+            cb.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          count++;
+        }
+      }
+      return count;
+    })
+    .catch(() => 0);
+  if (checkedNow > 0) pushStep('Godkände obligatoriskt integritetssamtycke (GDPR)');
+  return checkedNow;
+}
+
+async function solveAllScreeningQuestionsHybrid(page, payload, pushStep, unansweredOut, passIdx = 0) {
   const frames = page.frames().filter((f) => !isTrackerFrameUrl(f.url()));
   const pendingForAI = [];
   const frameByQid = new Map();
@@ -929,7 +1045,7 @@ async function solveAllScreeningQuestionsHybrid(page, payload, pushStep, unanswe
   // Pass 1: Extract unanswered questions across all frames and solve deterministic matches (customQA + boolean rules)
   for (let fIdx = 0; fIdx < frames.length; fIdx++) {
     const frame = frames[fIdx];
-    const extracted = await extractUnansweredQuestionsInFrame(frame, fIdx);
+    const extracted = await extractUnansweredQuestionsInFrame(frame, fIdx, passIdx);
     const deterministicActions = [];
 
     for (const q of extracted) {
@@ -1001,14 +1117,16 @@ async function solveAllScreeningQuestionsHybrid(page, payload, pushStep, unanswe
           textValue: ans.textValue || ''
         });
       } else {
-        unansweredOut.push({
-          id: q.id,
-          question: q.question,
-          type: q.type,
-          required: q.required,
-          options: q.options || [],
-          reason: ans?.reason || aiRes.error || 'Kunde inte besvaras säkert från din profil.'
-        });
+        if (!unansweredOut.some((u) => u.question === q.question)) {
+          unansweredOut.push({
+            id: q.id,
+            question: q.question,
+            type: q.type,
+            required: q.required,
+            options: q.options || [],
+            reason: ans?.reason || aiRes.error || 'Kunde inte besvaras säkert från din profil.'
+          });
+        }
       }
     }
 
@@ -1021,14 +1139,16 @@ async function solveAllScreeningQuestionsHybrid(page, payload, pushStep, unanswe
     }
   } else if (pendingForAI.length > 0) {
     for (const q of pendingForAI) {
-      unansweredOut.push({
-        id: q.id,
-        question: q.question,
-        type: q.type,
-        required: q.required,
-        options: q.options || [],
-        reason: 'AI-formulärlösaren var inte tillgänglig.'
-      });
+      if (!unansweredOut.some((u) => u.question === q.question)) {
+        unansweredOut.push({
+          id: q.id,
+          question: q.question,
+          type: q.type,
+          required: q.required,
+          options: q.options || [],
+          reason: 'AI-formulärlösaren var inte tillgänglig.'
+        });
+      }
     }
   }
 
@@ -1221,8 +1341,56 @@ export class AutoApplyEngine {
           pushStep(`Fyllde i ${totalFilled} standardfält & bilagor`);
         }
 
-        // Hybrid Rules + Gemini AI pass across all complex radios, multi-select checkbox groups, dropdowns & text fields
-        const { frameByQid } = await solveAllScreeningQuestionsHybrid(page, payload, pushStep, unansweredQuestions);
+        // 2-Pass Progressive Form Unlock Flow (handles Teamtailor's gated `pointer-events-none` sections!):
+        // Pass 1 answers opening questions -> waits for progressive section unlock -> Pass 2 fills newly unlocked
+        // questions, cover letter, and GDPR consent before Submit!
+        let frameByQid = new Map();
+        for (let pass = 0; pass < 2; pass++) {
+          if (holder.cancelled) throw new Error('Avbruten av användaren.');
+          const resPass = await solveAllScreeningQuestionsHybrid(page, payload, pushStep, unansweredQuestions, pass);
+          for (const [k, v] of resPass.frameByQid.entries()) frameByQid.set(k, v);
+          await page.waitForTimeout(700);
+          // Re-run cover letter + GDPR consent on newly unlocked sections!
+          for (const frame of page.frames()) {
+            if (isTrackerFrameUrl(frame.url())) continue;
+            await checkConsentCheckboxesInFrame(frame, pushStep);
+            if (payload.coverLetter) {
+              const cf = await frame
+                .evaluate((letter) => {
+                  const isLocked = (el) => {
+                    let cur = el;
+                    while (cur && cur !== document.body) {
+                      if (window.getComputedStyle(cur).pointerEvents === 'none') return true;
+                      cur = cur.parentElement;
+                    }
+                    return false;
+                  };
+                  const all = Array.from(document.querySelectorAll('textarea')).filter((t) => {
+                    const r = t.getBoundingClientRect();
+                    return (r.width > 0 || r.height > 0) && !isLocked(t) && !(t.value || '').trim();
+                  });
+                  const target = all.find((t) => {
+                    const parentTxt = (t.parentElement?.innerText || '').slice(0, 120);
+                    return /cover[_-]?letter|personligt brev|motivering|\bbrev\b/i.test(
+                      `${t.name || ''} ${t.id || ''} ${parentTxt}`.toLowerCase()
+                    );
+                  });
+                  if (!target) return false;
+                  const proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
+                  if (proto?.set) proto.set.call(target, letter);
+                  else target.value = letter;
+                  target.dispatchEvent(new Event('input', { bubbles: true }));
+                  target.dispatchEvent(new Event('change', { bubbles: true }));
+                  target.dispatchEvent(new Event('blur', { bubbles: true }));
+                  return true;
+                }, payload.coverLetter)
+                .catch(() => false);
+              if (cf) pushStep('Fyllde i personligt brev i upplåst textfält');
+            }
+          }
+          // If no required unknowns yet and nothing more locked, check whether Pass 2 found new questions
+          if (pass === 0 && unansweredQuestions.some((q) => q.required)) break;
+        }
 
         const unknownRequired = unansweredQuestions.filter((q) => q.required);
         if (unknownRequired.length > 0 && payload.autoSubmit) {
@@ -1272,8 +1440,23 @@ export class AutoApplyEngine {
               const btn = candidates.nth(i);
               if (!(await btn.isVisible().catch(() => false))) continue;
               if (!(await btn.isEnabled().catch(() => false))) continue;
-              const txt = ((await btn.innerText().catch(() => '')) || '').toLowerCase();
-              if (/logga in|sign in|sök jobb|search|prenumerera|avbryt|cancel|dela|share/i.test(txt)) continue;
+              const isPointerBlocked = await btn
+                .evaluate((el) => {
+                  let cur = el;
+                  while (cur && cur !== document.body) {
+                    if (window.getComputedStyle(cur).pointerEvents === 'none') return true;
+                    cur = cur.parentElement;
+                  }
+                  return false;
+                })
+                .catch(() => false);
+              if (isPointerBlocked) continue;
+              const txt = (
+                (await btn.innerText().catch(() => '')) ||
+                (await btn.getAttribute('value').catch(() => '')) ||
+                ''
+              ).toLowerCase();
+              if (/logga in|sign in|sök jobb|search|prenumerera|avbryt|cancel|dela|share|linkedin/i.test(txt)) continue;
 
               await btn.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
               await btn.click({ timeout: 4000 }).catch(() => {});

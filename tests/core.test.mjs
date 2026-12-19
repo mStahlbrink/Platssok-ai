@@ -92,9 +92,9 @@ test('JobTech helpers build params, deduplicate jobs, and classify web vs email 
   );
 });
 
-test('Gemini JSON parser extracts JSON inside markdown code fences or prose', () => {
-  assert.deepEqual(parseGeminiJson('```json\n[{"id":"1","score":95}]\n```'), [{ id: '1', score: 95 }]);
-  assert.deepEqual(parseGeminiJson('Här är resultatet:\n{"ok":true}\nTack!'), { ok: true });
+test('Gemini JSON parser extracts JSON inside markdown code fences, prose, or trailing-comma / unquoted-key responses', () => {
+  assert.deepEqual(parseGeminiJson('```json\n[{"id":"1","score":95,}]\n```'), [{ id: '1', score: 95 }]);
+  assert.deepEqual(parseGeminiJson('Här är resultatet:\n{ok: true,}\nTack!'), { ok: true });
 });
 
 test('Auto-apply screening question rules handle facts, negative questions, customQA, and unknown safety', () => {
@@ -225,55 +225,93 @@ test('AutoApplyEngine solves First Camp multi-checkbox & age-group form via Hybr
   }
 
   const formHtml = `<!DOCTYPE html>
-  <html lang="sv"><body>
+  <html lang="sv"><head><style>.locked { pointer-events: none; opacity: 0.5; }</style></head><body>
     <form id="app-form" novalidate>
       <input type="text" name="first_name" placeholder="Förnamn" />
       <input type="email" name="email" placeholder="E-post" />
 
-      <fieldset class="question">
-        <legend>Kan du uttrycka dig obehindrat i tal och skrift på svenska och engelska?*</legend>
-        <label><input type="radio" name="lang" value="ja"> Ja</label>
-        <label><input type="radio" name="lang" value="nej"> Nej</label>
+      <div class="mb-24"><label>Ladda upp CV* Obligatoriskt</label><input type="file" id="candidate_resume_remote_url" /></div>
+
+      <fieldset id="q_lang">
+        <legend>Kan du uttrycka dig obehindrat i tal och skrift på svenska och engelska?* Obligatoriskt</legend>
+        <div class="flex"><div class="choice-input-wrapper"><label><input type="radio" name="candidate[answers_attributes][0][boolean]" value="ja"> Ja</label></div>
+        <div class="choice-input-wrapper"><label><input type="radio" name="candidate[answers_attributes][0][boolean]" value="nej"> Nej</label></div></div>
       </fieldset>
 
-      <fieldset class="question">
-        <legend>Kan du arbeta oregelbundna tider, inklusive kvällar och helger?*</legend>
-        <label><input type="radio" name="shifts" value="ja"> Ja</label>
-        <label><input type="radio" name="shifts" value="nej"> Nej</label>
+      <fieldset id="q_shifts">
+        <legend>Kan du arbeta oregelbundna tider, inklusive kvällar och helger?* Obligatoriskt</legend>
+        <div class="flex"><div class="choice-input-wrapper"><label><input type="radio" name="candidate[answers_attributes][1][boolean]" value="ja"> Ja</label></div>
+        <div class="choice-input-wrapper"><label><input type="radio" name="candidate[answers_attributes][1][boolean]" value="nej"> Nej</label></div></div>
       </fieldset>
 
-      <fieldset class="question">
-        <legend>Vilken period har du möjlighet att arbeta?*</legend>
-        <label><input type="checkbox" name="period" value="apr_sep"> April - September</label>
-        <label><input type="checkbox" name="period" value="maj_aug"> Maj - Augusti</label>
-        <label><input type="checkbox" name="period" value="jun_aug"> Mitten av juni - Mitten av augusti</label>
-      </fieldset>
+      <div id="gated-section" class="locked">
+        <fieldset id="q_period">
+          <legend>Vilken period har du möjlighet att arbeta?* Obligatoriskt</legend>
+          <div class="flex"><div class="choice-input-wrapper"><label><input type="checkbox" name="candidate[answers_attributes][2][choices][]" value="apr_sep"> April - September</label></div>
+          <div class="choice-input-wrapper"><label><input type="checkbox" name="candidate[answers_attributes][2][choices][]" value="maj_aug"> Maj - Augusti</label></div>
+          <div class="choice-input-wrapper"><label><input type="checkbox" name="candidate[answers_attributes][2][choices][]" value="jun_aug"> Mitten av juni - Mitten av augusti</label></div></div>
+        </fieldset>
 
-      <fieldset class="question">
-        <legend>Vissa tjänster har en åldersgräns på 18 eller 20 år. Vilken åldersgrupp tillhör du?*</legend>
-        <label><input type="radio" name="age_group" value="u18"> Under 18 år</label>
-        <label><input type="radio" name="age_group" value="18_19"> 18-19 år</label>
-        <label><input type="radio" name="age_group" value="20plus"> 20 år eller äldre</label>
-      </fieldset>
+        <fieldset id="q_age">
+          <legend>Vissa tjänster har en åldersgräns på 18 eller 20 år. Vilken åldersgrupp tillhör du?* Obligatoriskt</legend>
+          <div class="flex"><div class="choice-input-wrapper"><label><input type="radio" name="candidate[answers_attributes][3][choice]" value="u18"> Under 18 år</label></div>
+          <div class="choice-input-wrapper"><label><input type="radio" name="candidate[answers_attributes][3][choice]" value="18_19"> 18-19 år</label></div>
+          <div class="choice-input-wrapper"><label><input type="radio" name="candidate[answers_attributes][3][choice]" value="20plus"> 20 år eller äldre</label></div></div>
+        </fieldset>
 
-      <fieldset class="question">
-        <legend>Bor du på orten, eller kan ordna eget boende på orten du söker till?*</legend>
-        <label><input type="radio" name="housing" value="ja"> Ja</label>
-        <label><input type="radio" name="housing" value="nej"> Nej</label>
-      </fieldset>
+        <fieldset id="q_housing">
+          <legend>Bor du på orten, eller kan ordna eget boende på orten du söker till?* Obligatoriskt</legend>
+          <div class="flex"><div class="choice-input-wrapper"><label><input type="radio" name="candidate[answers_attributes][4][boolean]" value="ja"> Ja</label></div>
+          <div class="choice-input-wrapper"><label><input type="radio" name="candidate[answers_attributes][4][boolean]" value="nej"> Nej</label></div></div>
+        </fieldset>
 
-      <button type="submit">Skicka ansökan</button>
+        <div class="question mb-48">
+          <label for="service_txt">Beskriv med egna ord vad service/värdskap betyder för dig.* Obligatoriskt</label>
+          <textarea id="service_txt" name="candidate[answers_attributes][5][text]"></textarea>
+        </div>
+
+        <div class="mb-24"><label>Övriga dokument</label><input type="file" id="candidate_file_remote_url" /></div>
+
+        <div>
+          <label for="cover_txt">Personligt brev</label>
+          <textarea id="cover_txt" name="candidate[job_applications_attributes][0][cover_letter]"></textarea>
+        </div>
+
+        <div class="mb-12">
+          <input type="checkbox" id="candidate_consent_given" name="candidate[consent_given]" />
+          <span>Obligatoriskt. När jag skickar in min ansökan godkänner jag Integritetspolicy.</span>
+        </div>
+        <div class="mb-12">
+          <input type="checkbox" id="candidate_consent_given_future_jobs" name="candidate[consent_given_future_jobs]" />
+          <span>Ja, skicka framtida jobberbjudanden.</span>
+        </div>
+
+        <input type="submit" value="Skicka ansökan" />
+      </div>
     </form>
     <div id="result"></div>
     <script>
-      document.getElementById('app-form').addEventListener('submit', (e) => {
+      const form = document.getElementById('app-form');
+      const gated = document.getElementById('gated-section');
+      const checkUnlock = () => {
+        const fd = new FormData(form);
+        if (fd.get('candidate[answers_attributes][0][boolean]') && fd.get('candidate[answers_attributes][1][boolean]')) {
+          gated.classList.remove('locked');
+        }
+      };
+      form.addEventListener('change', checkUnlock);
+      form.addEventListener('submit', (e) => {
         e.preventDefault();
         const fd = new FormData(e.target);
-        const ok = fd.get('lang') === 'ja'
-          && fd.get('shifts') === 'ja'
-          && fd.getAll('period').length >= 1
-          && fd.get('age_group') === '20plus'
-          && fd.get('housing') === 'ja';
+        const ok = fd.get('candidate[answers_attributes][0][boolean]') === 'ja'
+          && fd.get('candidate[answers_attributes][1][boolean]') === 'ja'
+          && fd.getAll('candidate[answers_attributes][2][choices][]').length >= 1
+          && fd.get('candidate[answers_attributes][3][choice]') === '20plus'
+          && fd.get('candidate[answers_attributes][4][boolean]') === 'ja'
+          && String(fd.get('candidate[answers_attributes][5][text]') || '').length > 5
+          && String(fd.get('candidate[job_applications_attributes][0][cover_letter]') || '').includes('Hej!')
+          && document.getElementById('candidate_consent_given').checked
+          && !document.getElementById('candidate_consent_given_future_jobs').checked;
         document.getElementById('result').innerText = ok ? 'Tack för din ansökan!' : 'Måste anges';
       });
     </script>
@@ -288,12 +326,13 @@ test('AutoApplyEngine solves First Camp multi-checkbox & age-group form via Hybr
   const engine = new AutoApplyEngine(null);
 
   try {
-    // Scenario 1: AI solves multi-checkbox + age bracket + housing -> submits and confirms!
+    // Scenario 1: 2-pass Teamtailor progressive unlock + multi-checkbox + age bracket + screening textarea + cover letter + GDPR!
     const res1 = await engine.run({
       url: `http://127.0.0.1:${port}/`,
       firstName: 'Anna',
       fullName: 'Anna Lindqvist',
       applicantEmail: 'anna@example.com',
+      coverLetter: 'Hej! Jag söker tjänsten som receptionist.',
       autoSubmit: true,
       headless: true,
       facts: { license: 'Inget körkort', forklift: 'Inget truckkort' },
@@ -307,12 +346,14 @@ test('AutoApplyEngine solves First Camp multi-checkbox & age-group form via Hybr
             answers.set(q.id, { id: q.id, status: 'answered', selectedOptionIndices: [2], textValue: '' });
           } else if (q.question.includes('boende')) {
             answers.set(q.id, { id: q.id, status: 'answered', selectedOptionIndices: [0], textValue: '' });
+          } else if (q.question.includes('service/värdskap')) {
+            answers.set(q.id, { id: q.id, status: 'answered', selectedOptionIndices: [], textValue: 'God service handlar om värme, lyhördhet och att få varje gäst att känna sig välkommen.' });
           }
         }
         return { answers, model: 'mock-gemini', error: '' };
       }
     });
-    assert.equal(res1.confirmed, true, `Expected confirmed submit, got: ${res1.error}`);
+    assert.equal(res1.confirmed, true, `Expected confirmed submit, got: ${res1.error} | steps: ${(res1.steps || []).join(' -> ')}`);
     assert.equal(res1.submitted, true);
 
     // Scenario 2: AI marks housing as genuinely unknown -> bot stops safely before Submit!
@@ -321,6 +362,7 @@ test('AutoApplyEngine solves First Camp multi-checkbox & age-group form via Hybr
       firstName: 'Anna',
       fullName: 'Anna Lindqvist',
       applicantEmail: 'anna@example.com',
+      coverLetter: 'Hej! Jag söker tjänsten.',
       autoSubmit: true,
       headless: true,
       facts: { license: 'Inget körkort', forklift: 'Inget truckkort' },
@@ -332,6 +374,8 @@ test('AutoApplyEngine solves First Camp multi-checkbox & age-group form via Hybr
             answers.set(q.id, { id: q.id, status: 'answered', selectedOptionIndices: [0, 1], textValue: '' });
           } else if (q.question.includes('åldersgrupp')) {
             answers.set(q.id, { id: q.id, status: 'answered', selectedOptionIndices: [2], textValue: '' });
+          } else if (q.question.includes('service/värdskap')) {
+            answers.set(q.id, { id: q.id, status: 'answered', selectedOptionIndices: [], textValue: 'Varmt bemötande.' });
           } else if (q.question.includes('boende')) {
             answers.set(q.id, { id: q.id, status: 'unknown', selectedOptionIndices: [], textValue: '', reason: 'Annan ort' });
           }

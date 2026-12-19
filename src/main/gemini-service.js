@@ -28,33 +28,56 @@ export function getCachedModel() {
   return cachedWorkingModel;
 }
 
+function repairJsonCandidate(str) {
+  return String(str || '')
+    .replace(/^\uFEFF/, '')
+    // Remove trailing commas before closing ] or }
+    .replace(/,\s*([}\]])/g, '$1')
+    // Quote simple unquoted object keys on new lines or after { / ,
+    .replace(/([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)/g, '$1"$2"$3')
+    .trim();
+}
+
 export function parseGeminiJson(text) {
   const cleaned = String(text || '').trim();
   const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
   const candidate = fenceMatch ? fenceMatch[1].trim() : cleaned;
 
-  try {
-    return JSON.parse(candidate);
-  } catch {
-    const startObj = candidate.indexOf('{');
-    const startArr = candidate.indexOf('[');
-    let start = -1;
-    if (startObj !== -1 && startArr !== -1) start = Math.min(startObj, startArr);
-    else start = Math.max(startObj, startArr);
-
-    if (start !== -1) {
-      const endObj = candidate.lastIndexOf('}');
-      const endArr = candidate.lastIndexOf(']');
-      const end = Math.max(endObj, endArr);
-      if (end > start) {
-        return JSON.parse(candidate.slice(start, end + 1));
+  const tryParse = (raw) => {
+    try {
+      return { ok: true, value: JSON.parse(raw) };
+    } catch {
+      try {
+        return { ok: true, value: JSON.parse(repairJsonCandidate(raw)) };
+      } catch (err) {
+        return { ok: false, err };
       }
     }
-    throw new Error('Kunde inte tolka JSON-svaret från Gemini.');
+  };
+
+  const direct = tryParse(candidate);
+  if (direct.ok) return direct.value;
+
+  const startObj = candidate.indexOf('{');
+  const startArr = candidate.indexOf('[');
+  let start = -1;
+  if (startObj !== -1 && startArr !== -1) start = Math.min(startObj, startArr);
+  else start = Math.max(startObj, startArr);
+
+  if (start !== -1) {
+    const endObj = candidate.lastIndexOf('}');
+    const endArr = candidate.lastIndexOf(']');
+    const end = Math.max(endObj, endArr);
+    if (end > start) {
+      const sliced = tryParse(candidate.slice(start, end + 1));
+      if (sliced.ok) return sliced.value;
+      throw sliced.err;
+    }
   }
+  throw new Error('Kunde inte tolka JSON-svaret från Gemini.');
 }
 
-async function sendGenerateContent(prompt, expectJson, apiKey, modelName, useHeader) {
+async function sendGenerateContent(prompt, expectJson, apiKey, modelName, useHeader, responseSchema = null) {
   const baseUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`;
   const url = useHeader ? baseUrl : `${baseUrl}?key=${encodeURIComponent(apiKey)}`;
   const headers = { 'Content-Type': 'application/json' };
@@ -63,6 +86,9 @@ async function sendGenerateContent(prompt, expectJson, apiKey, modelName, useHea
   const body = { contents: [{ parts: [{ text: prompt }] }] };
   if (expectJson) {
     body.generationConfig = { responseMimeType: 'application/json' };
+    if (responseSchema) {
+      body.generationConfig.responseSchema = responseSchema;
+    }
   }
 
   let res;
@@ -140,7 +166,7 @@ async function discoverAvailableModel(apiKey) {
   }
 }
 
-export async function callGemini(prompt, { apiKey, expectJson = false } = {}) {
+export async function callGemini(prompt, { apiKey, expectJson = false, responseSchema = null } = {}) {
   const key = cleanApiKey(apiKey);
   if (!key) {
     throw new Error(
@@ -163,7 +189,7 @@ export async function callGemini(prompt, { apiKey, expectJson = false } = {}) {
 
   for (const model of modelsToTry) {
     try {
-      const text = await sendGenerateContent(prompt, expectJson, key, model, useHeaderPrimary);
+      const text = await sendGenerateContent(prompt, expectJson, key, model, useHeaderPrimary, responseSchema);
       cachedWorkingModel = model;
       return { text, model };
     } catch (err) {
@@ -171,7 +197,7 @@ export async function callGemini(prompt, { apiKey, expectJson = false } = {}) {
       if (err.status === 401 || err.status === 403) {
         // Try alternate auth mode once before failing
         try {
-          const textAlt = await sendGenerateContent(prompt, expectJson, key, model, !useHeaderPrimary);
+          const textAlt = await sendGenerateContent(prompt, expectJson, key, model, !useHeaderPrimary, responseSchema);
           cachedWorkingModel = model;
           return { text: textAlt, model };
         } catch (altErr) {
@@ -185,7 +211,7 @@ export async function callGemini(prompt, { apiKey, expectJson = false } = {}) {
   const liveModel = await discoverAvailableModel(key);
   if (liveModel && !modelsToTry.includes(liveModel)) {
     try {
-      const text = await sendGenerateContent(prompt, expectJson, key, liveModel, useHeaderPrimary);
+      const text = await sendGenerateContent(prompt, expectJson, key, liveModel, useHeaderPrimary, responseSchema);
       cachedWorkingModel = liveModel;
       return { text, model: liveModel };
     } catch (err) {
@@ -422,12 +448,39 @@ export async function solveFormQuestionsWithAI(questions, jobContext = {}, profi
     '[{"id":"q_0","status":"answered","selectedOptionIndices":[0],"textValue":"","reason":"kort motivering"}]'
   ].join('\n');
 
+  const formAnswerSchema = {
+    type: 'ARRAY',
+    items: {
+      type: 'OBJECT',
+      properties: {
+        id: { type: 'STRING' },
+        status: { type: 'STRING', enum: ['answered', 'unknown'] },
+        selectedOptionIndices: { type: 'ARRAY', items: { type: 'INTEGER' } },
+        textValue: { type: 'STRING' },
+        reason: { type: 'STRING' }
+      },
+      required: ['id', 'status', 'selectedOptionIndices', 'textValue', 'reason']
+    }
+  };
+
   try {
-    const { text, model } = await callGemini(prompt, { apiKey: key, expectJson: true });
+    const { text, model } = await callGemini(prompt, {
+      apiKey: key,
+      expectJson: true,
+      responseSchema: formAnswerSchema
+    });
     const parsed = parseGeminiJson(text);
     const answers = normalizeAiFormAnswers(parsed, compactQuestions);
     return { answers, model, error: '' };
   } catch (err) {
-    return { answers: new Map(), model: null, error: err.message };
+    // Retry once without schema in case a fallback model doesn't support responseSchema
+    try {
+      const { text, model } = await callGemini(prompt, { apiKey: key, expectJson: true });
+      const parsed = parseGeminiJson(text);
+      const answers = normalizeAiFormAnswers(parsed, compactQuestions);
+      return { answers, model, error: '' };
+    } catch (retryErr) {
+      return { answers: new Map(), model: null, error: retryErr.message || err.message };
+    }
   }
 }
