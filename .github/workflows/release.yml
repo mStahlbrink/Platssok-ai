@@ -28,7 +28,7 @@ jobs:
           git -c "http.extraheader=AUTHORIZATION: basic $auth" clone --depth 1 --branch "${{ github.ref_name }}" "https://github.com/${{ github.repository }}.git" .
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: 'npm'
@@ -53,7 +53,20 @@ jobs:
           Write-Host "Release version: v$nextVer"
           npm version $nextVer --no-git-tag-version --allow-same-version
 
-      - name: Build and publish Windows installer & auto-update metadata
+      - name: Build Windows installer, portable exe, and auto-update metadata
+        run: npx electron-builder --win --publish never
+
+      - name: Publish GitHub Release
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx electron-builder --win --publish always
+        run: |
+          $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tag = "v$ver"
+          $assets = @(
+            (Get-Item "release/PlatsSok-AI-Setup-$ver.exe").FullName,
+            (Get-Item "release/PlatsSok-AI-Setup-$ver.exe.blockmap").FullName,
+            (Get-Item "release/PlatsSok-AI-Portable-$ver.exe").FullName,
+            (Get-Item "release/latest.yml").FullName
+          )
+          gh release create $tag $assets --title "PlatsSok AI $tag" --generate-notes --latest
