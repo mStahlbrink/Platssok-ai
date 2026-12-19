@@ -227,9 +227,6 @@ test('AutoApplyEngine solves First Camp multi-checkbox & age-group form via Hybr
   const formHtml = `<!DOCTYPE html>
   <html lang="sv"><head><style>.locked { pointer-events: none; opacity: 0.5; }</style></head><body>
     <form id="app-form" novalidate>
-      <input type="text" name="first_name" placeholder="Förnamn" />
-      <input type="email" name="email" placeholder="E-post" />
-
       <div class="mb-24"><label>Ladda upp CV* Obligatoriskt</label><input type="file" id="candidate_resume_remote_url" /></div>
 
       <fieldset id="q_lang">
@@ -245,6 +242,10 @@ test('AutoApplyEngine solves First Camp multi-checkbox & age-group form via Hybr
       </fieldset>
 
       <div id="gated-section" class="locked">
+        <input type="text" name="candidate[first_name]" placeholder="Förnamn" />
+        <input type="text" name="candidate[last_name]" placeholder="Efternamn" />
+        <input type="email" name="candidate[email]" placeholder="E-post" />
+        <input type="tel" name="candidate[phone]" placeholder="Telefon" />
         <fieldset id="q_period">
           <legend>Vilken period har du möjlighet att arbeta?* Obligatoriskt</legend>
           <div class="flex"><div class="choice-input-wrapper"><label><input type="checkbox" name="candidate[answers_attributes][2][choices][]" value="apr_sep"> April - September</label></div>
@@ -308,6 +309,10 @@ test('AutoApplyEngine solves First Camp multi-checkbox & age-group form via Hybr
           && fd.getAll('candidate[answers_attributes][2][choices][]').length >= 1
           && fd.get('candidate[answers_attributes][3][choice]') === '20plus'
           && fd.get('candidate[answers_attributes][4][boolean]') === 'ja'
+          && String(fd.get('candidate[first_name]') || '').trim() === 'Anna'
+          && String(fd.get('candidate[last_name]') || '').trim() === 'Lindqvist'
+          && String(fd.get('candidate[email]') || '').trim() === 'anna@example.com'
+          && String(fd.get('candidate[phone]') || '').trim().length >= 5
           && String(fd.get('candidate[answers_attributes][5][text]') || '').length > 5
           && String(fd.get('candidate[job_applications_attributes][0][cover_letter]') || '').includes('Hej!')
           && document.getElementById('candidate_consent_given').checked
@@ -330,8 +335,10 @@ test('AutoApplyEngine solves First Camp multi-checkbox & age-group form via Hybr
     const res1 = await engine.run({
       url: `http://127.0.0.1:${port}/`,
       firstName: 'Anna',
+      lastName: 'Lindqvist',
       fullName: 'Anna Lindqvist',
       applicantEmail: 'anna@example.com',
+      phone: '070-123 45 67',
       coverLetter: 'Hej! Jag söker tjänsten som receptionist.',
       autoSubmit: true,
       headless: true,

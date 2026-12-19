@@ -17,7 +17,7 @@ import { execFile } from 'node:child_process';
 import { chromium } from 'playwright';
 import { createFormattedPdfBuffer } from './pdf-generator.js';
 
-export const ENGINE_VERSION = '4.2';
+export const ENGINE_VERSION = '4.3';
 const JOB_TIMEOUT_MS = 60000;
 
 export function makeShortName(fullName) {
@@ -853,18 +853,37 @@ async function extractValidationErrorsAndSnapshot(page) {
   return { errors: combinedErrors, formSnapshot: snapshot };
 }
 
-async function fillStandardFieldsInFrame(frame, payload, files, pushStep) {
+async function fillContactInputsInFrame(frame, payload) {
   if (isTrackerFrameUrl(frame.url())) return 0;
 
   let filledFields = 0;
   const fillIf = async (sel, val) => {
     if (!val) return;
-    const el = frame.locator(sel).first();
-    if (await el.isVisible().catch(() => false)) {
+    const locator = frame.locator(sel);
+    const count = Math.min(3, await locator.count().catch(() => 0));
+    for (let i = 0; i < count; i++) {
+      const el = locator.nth(i);
+      if (!(await el.isVisible().catch(() => false))) continue;
+      const locked = await el
+        .evaluate((node) => {
+          let cur = node;
+          while (cur && cur !== document.body) {
+            if (window.getComputedStyle(cur).pointerEvents === 'none') return true;
+            cur = cur.parentElement;
+          }
+          return false;
+        })
+        .catch(() => false);
+      if (locked) continue;
       const cur = await el.inputValue({ timeout: 1500 }).catch(() => '');
-      if (!cur) {
-        await el.fill(String(val), { timeout: 2500 }).catch(() => {});
+      if (cur) return;
+      const ok = await el
+        .fill(String(val), { timeout: 2500 })
+        .then(() => true)
+        .catch(() => false);
+      if (ok) {
         filledFields++;
+        return;
       }
     }
   };
@@ -895,6 +914,14 @@ async function fillStandardFieldsInFrame(frame, payload, files, pushStep) {
       }, payload.axfoodQuestionnaire.personalNumber)
       .catch(() => {});
   }
+
+  return filledFields;
+}
+
+async function fillStandardFieldsInFrame(frame, payload, files, pushStep) {
+  if (isTrackerFrameUrl(frame.url())) return 0;
+
+  let filledFields = await fillContactInputsInFrame(frame, payload);
 
   // Fill ONLY the actual cover-letter textarea (never overwrite screening question textareas like "Beskriv vad service betyder...")
   if (payload.coverLetter) {
@@ -1350,9 +1377,13 @@ export class AutoApplyEngine {
           const resPass = await solveAllScreeningQuestionsHybrid(page, payload, pushStep, unansweredQuestions, pass);
           for (const [k, v] of resPass.frameByQid.entries()) frameByQid.set(k, v);
           await page.waitForTimeout(700);
-          // Re-run cover letter + GDPR consent on newly unlocked sections!
+          // Re-run contact fields, cover letter & GDPR consent on newly unlocked sections!
           for (const frame of page.frames()) {
             if (isTrackerFrameUrl(frame.url())) continue;
+            const unlockedContacts = await fillContactInputsInFrame(frame, payload);
+            if (unlockedContacts > 0) {
+              pushStep(`Fyllde i ${unlockedContacts} kontaktuppgifter i upplåst sektion`);
+            }
             await checkConsentCheckboxesInFrame(frame, pushStep);
             if (payload.coverLetter) {
               const cf = await frame
