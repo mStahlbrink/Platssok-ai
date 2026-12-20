@@ -1,11 +1,11 @@
-// PlatsSök AI Desktop v4.6 — Electron Main Process
+// PlatsSök AI Desktop v4.7 — Electron Main Process
 import { app, BrowserWindow, ipcMain, dialog, shell, safeStorage, Notification, Tray, Menu, nativeImage } from 'electron';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { DesktopStorage, DEFAULT_REGION_ID } from './storage.js';
+import { DesktopStorage, DEFAULT_REGION_ID, buildActivityReportCsv } from './storage.js';
 import { searchJobs, fetchOccupationFields, deduplicateJobs } from './jobtech-service.js';
 import { isJobRealisticForProfile } from './cv-filter.js';
 import { geocodeSwedishLocation } from './geocoder.js';
@@ -14,6 +14,8 @@ import { createApplicationEmlBuffer, buildGmailComposeUrl } from './eml-generato
 import {
   testGeminiConnection,
   generateTailoredCoverLetter,
+  extractCvTextFromPdfWithAI,
+  generateInterviewPrepWithAI,
   rankJobsWithAI,
   scoreBatchJobsWithAI,
   scanMissingQuestionsWithAI,
@@ -259,7 +261,8 @@ function registerIpcHandlers() {
     const settings = storage.loadSettings();
     const appliedJobs = storage.loadAppliedJobs();
     const cv = storage.ensureCvPdf(profile);
-    return { profile, settings, appliedJobs, cv };
+    const cvProfiles = storage.listCvProfiles(profile);
+    return { profile, settings, appliedJobs, cv, cvProfiles };
   });
 
   ipcMain.handle('storage:save-profile', (_event, profile) => {
@@ -268,13 +271,31 @@ function registerIpcHandlers() {
     if (cvMeta.isDefault) {
       storage.regenerateDefaultCvPdf(saved);
     }
-    return { profile: saved, cv: storage.ensureCvPdf(saved) };
+    return { profile: saved, cv: storage.ensureCvPdf(saved), cvProfiles: storage.listCvProfiles(saved) };
   });
 
   ipcMain.handle('storage:save-settings', (_event, settings) => {
     const saved = storage.saveSettings(settings);
     syncSystemTrayAndLoginItem(saved);
     return saved;
+  });
+
+  ipcMain.handle('storage:update-applied-meta', (_event, { jobId, stage, notes, pendingTest } = {}) => {
+    return storage.updateAppliedJobMeta(jobId, { stage, notes, pendingTest });
+  });
+
+  ipcMain.handle('applied:export-csv', async (_event, { month = '' } = {}) => {
+    const applied = storage.loadAppliedJobs();
+    const csv = buildActivityReportCsv(applied, { month });
+    const suffix = month || new Date().toISOString().slice(0, 7);
+    const res = await dialog.showSaveDialog(mainWindow, {
+      title: 'Exportera Aktivitetsrapport (CSV)',
+      defaultPath: `platssok-aktivitetsrapport-${suffix}.csv`,
+      filters: [{ name: 'CSV (Excel / Aktivitetsrapport)', extensions: ['csv'] }]
+    });
+    if (res.canceled || !res.filePath) return { canceled: true };
+    fs.writeFileSync(res.filePath, csv, 'utf8');
+    return { canceled: false, filePath: res.filePath, count: Math.max(0, csv.trim().split('\n').length - 1) };
   });
 
   ipcMain.handle('storage:delete-applied', (_event, jobId) => {
@@ -289,7 +310,7 @@ function registerIpcHandlers() {
     return storage.getScreenshotBase64(jobId);
   });
 
-  // CV PDF management
+  // CV PDF & Multi-CV Profile Management
   ipcMain.handle('cv:upload-dialog', async () => {
     const res = await dialog.showOpenDialog(mainWindow, {
       title: 'Välj ditt CV (PDF)',
@@ -299,7 +320,44 @@ function registerIpcHandlers() {
     if (res.canceled || !res.filePaths?.length) return { canceled: true };
     const src = res.filePaths[0];
     const cv = storage.saveUploadedCvPdf(src, path.basename(src));
-    return { canceled: false, cv };
+    const profile = storage.loadProfile();
+    return { canceled: false, cv, cvProfiles: storage.listCvProfiles(profile) };
+  });
+
+  ipcMain.handle('cv:extract-text', async (_event, { profileId = 'default' } = {}) => {
+    const profile = storage.loadProfile();
+    const resolved = storage.resolveCvProfileForJob(profile, null, profileId);
+    if (!resolved?.cvFilePath || !fs.existsSync(resolved.cvFilePath)) {
+      return { ok: false, text: '', error: 'Ingen uppladdad PDF-fil hittades.' };
+    }
+    const buf = fs.readFileSync(resolved.cvFilePath);
+    return extractCvTextFromPdfWithAI(buf, profile);
+  });
+
+  ipcMain.handle('cv:profiles-save', (_event, entry) => {
+    return storage.saveCvProfile(entry || {});
+  });
+
+  ipcMain.handle('cv:profiles-upload-pdf', async (_event, profileId) => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Välj CV-PDF för denna profil',
+      properties: ['openFile'],
+      filters: [{ name: 'PDF-dokument', extensions: ['pdf'] }]
+    });
+    if (res.canceled || !res.filePaths?.length) return { canceled: true };
+    const src = res.filePaths[0];
+    const out = storage.uploadCvPdfForProfile(profileId, src, path.basename(src));
+    return { canceled: false, ...out };
+  });
+
+  ipcMain.handle('cv:profiles-delete', (_event, profileId) => {
+    return storage.deleteCvProfile(profileId);
+  });
+
+  ipcMain.handle('cv:profiles-set-active', (_event, profileId) => {
+    const profile = storage.loadProfile();
+    const saved = storage.saveProfile({ ...profile, activeCvProfileId: profileId || 'default' });
+    return { profile: saved, cvProfiles: storage.listCvProfiles(saved) };
   });
 
   ipcMain.handle('cv:open', async () => {
@@ -329,9 +387,10 @@ function registerIpcHandlers() {
   });
 
   // Email-only Job Application Helpers (.eml with pre-attached CV PDF + Gmail compose)
-  ipcMain.handle('email:open-draft', async (_event, { job, coverLetter, recordApplied = true } = {}) => {
+  ipcMain.handle('email:open-draft', async (_event, { job, coverLetter, cvProfileId = '', recordApplied = true } = {}) => {
     const profile = storage.loadProfile();
-    const cv = storage.ensureCvPdf(profile);
+    const resolvedCv = storage.resolveCvProfileForJob(profile, job, cvProfileId);
+    const cv = { filePath: resolvedCv.cvFilePath, name: resolvedCv.cvFileName };
     const to = String(job?._applyMeta?.email || job?.application_details?.email || '').trim();
     if (!to) {
       return { ok: false, error: 'Annonsen saknar en giltig e-postadress.' };
@@ -441,16 +500,17 @@ function registerIpcHandlers() {
     return { ok: true, settings: storage.deleteSearchPreset(presetId) };
   });
 
-  // Backup Export / Import
-  ipcMain.handle('backup:export', async () => {
+  // Backup Export / Import (omits secrets by default for safety; includes uploaded CV PDF)
+  ipcMain.handle('backup:export', async (_event, { includeSecrets = false, includeCvPdf = true } = {}) => {
     const res = await dialog.showSaveDialog(mainWindow, {
       title: 'Exportera PlatsSök AI-backup',
       defaultPath: `platssok-backup-${new Date().toISOString().slice(0, 10)}.json`,
       filters: [{ name: 'JSON Backup', extensions: ['json'] }]
     });
     if (res.canceled || !res.filePath) return { canceled: true };
-    fs.writeFileSync(res.filePath, JSON.stringify(storage.exportBackup(), null, 2), 'utf8');
-    return { canceled: false, filePath: res.filePath };
+    const payload = storage.exportBackup({ includeSecrets: !!includeSecrets, includeCvPdf: includeCvPdf !== false });
+    fs.writeFileSync(res.filePath, JSON.stringify(payload, null, 2), 'utf8');
+    return { canceled: false, filePath: res.filePath, includesSecrets: !!includeSecrets };
   });
 
   ipcMain.handle('backup:import', async () => {
@@ -463,7 +523,7 @@ function registerIpcHandlers() {
     const parsed = JSON.parse(fs.readFileSync(res.filePaths[0], 'utf8'));
     const restored = storage.importBackup(parsed);
     const cv = storage.ensureCvPdf(restored.profile);
-    return { canceled: false, ...restored, cv };
+    return { canceled: false, ...restored, cv, cvProfiles: storage.listCvProfiles(restored.profile) };
   });
 
   // Arbetsförmedlingen JobTech API
@@ -497,7 +557,7 @@ function registerIpcHandlers() {
 
     const realisticOnly = opts.realisticOnly !== false;
     const realistic = realisticOnly
-      ? visibleHits.filter((j) => isJobRealisticForProfile(j, profile))
+      ? visibleHits.filter((j) => isJobRealisticForProfile(j, profile, settings))
       : visibleHits;
 
     await enrichJobsWithCommute(realistic, homeCoords, { hasLicense: hasDriversLicense(profile) });
@@ -580,7 +640,13 @@ function registerIpcHandlers() {
           published: '1',
           limit: 60
         })
-          .then((r) => r.hits.map((h) => ({ ...h, _radarSource: p.name || 'Standard' })))
+          .then((r) =>
+            r.hits.map((h) => ({
+              ...h,
+              _radarSource: p.name || 'Standard',
+              _radarMaxCommute: Number(p.maxCommuteMin) || 0
+            }))
+          )
           .catch(() => []);
       })
     );
@@ -590,10 +656,10 @@ function registerIpcHandlers() {
       (j) =>
         !appliedIds.has(j.id) &&
         !storage.isJobBlockedOrHidden(j, settings) &&
-        isJobRealisticForProfile(j, profile)
+        isJobRealisticForProfile(j, profile, settings)
     );
 
-    const annotated = eligible
+    const annotatedRaw = eligible
       .map((j) => ({
         ...j,
         _isNewRadar: !seenSet.has(j.id)
@@ -602,9 +668,19 @@ function registerIpcHandlers() {
         if (a._isNewRadar !== b._isNewRadar) return a._isNewRadar ? -1 : 1;
         return new Date(b.publication_date || 0) - new Date(a.publication_date || 0);
       })
-      .slice(0, 50);
+      .slice(0, 60);
 
-    await enrichJobsWithCommute(annotated, homeCoords, { hasLicense: hasDriversLicense(profile) });
+    await enrichJobsWithCommute(annotatedRaw, homeCoords, { hasLicense: hasDriversLicense(profile) });
+
+    // Respect each saved search preset's maxCommuteMin filter
+    const annotated = annotatedRaw
+      .filter((j) => {
+        const cap = Number(j._radarMaxCommute) || 0;
+        if (!cap || j.remote_work) return true;
+        if (!j._commute || typeof j._commute.primaryMin !== 'number') return true;
+        return j._commute.primaryMin <= cap;
+      })
+      .slice(0, 50);
 
     let aiModel = null;
     if (scoreWithAi && cleanApiKey(profile.apiKey) && annotated.length > 0) {
@@ -657,15 +733,42 @@ function registerIpcHandlers() {
     return testGeminiConnection(key);
   });
 
-  ipcMain.handle('gemini:tailor-letter', async (_event, job) => {
+  ipcMain.handle('gemini:tailor-letter', async (_event, payload) => {
+    const job = payload && payload.job ? payload.job : payload;
+    const cvProfileId = payload && payload.cvProfileId ? payload.cvProfileId : '';
     const profile = storage.loadProfile();
     const recentApplied = storage.loadAppliedJobs();
-    return generateTailoredCoverLetter(job, profile, recentApplied);
+    const cvProfile = storage.resolveCvProfileForJob(profile, job, cvProfileId);
+    const out = await generateTailoredCoverLetter(job, profile, recentApplied, { cvProfile });
+    return {
+      ...out,
+      cvProfileUsed: {
+        id: cvProfile.id,
+        name: cvProfile.name,
+        matchMode: cvProfile.matchMode
+      }
+    };
   });
 
-  ipcMain.handle('gemini:rank-jobs', async (_event, { q = '', region = '', radiusKm = 0, published = 'all' } = {}) => {
+  ipcMain.handle('gemini:interview-prep', async (_event, { jobId, forceRegenerate = false } = {}) => {
+    const profile = storage.loadProfile();
+    const list = storage.loadAppliedJobs();
+    const item = list.find((x) => String(x.jobId) === String(jobId));
+    if (!item) {
+      throw new Error('Hittade inte ansökan i historiken.');
+    }
+    if (item.interviewPrep && !forceRegenerate) {
+      return { prepText: item.interviewPrep, model: 'cached', cached: true, appliedJobs: list };
+    }
+    const { prepText, model } = await generateInterviewPrepWithAI(item, profile);
+    const updated = storage.updateAppliedJobMeta(jobId, { interviewPrep: prepText });
+    return { prepText, model, cached: false, appliedJobs: updated };
+  });
+
+  ipcMain.handle('gemini:rank-jobs', async (_event, { q = '', region = '', radiusKm = 0, published = 'all', includeApplied = false } = {}) => {
     const profile = storage.loadProfile();
     const settings = storage.loadSettings();
+    const appliedIds = new Set(storage.loadAppliedJobs().map((x) => String(x.jobId)));
     const homeCoords = await ensureHomeCoords(profile, settings);
     const useRadius = Number(radiusKm) > 0 && homeCoords;
     const { hits } = await searchJobs({
@@ -678,7 +781,12 @@ function registerIpcHandlers() {
       limit: 60
     });
     const realistic = hits
-      .filter((j) => !storage.isJobBlockedOrHidden(j, settings) && isJobRealisticForProfile(j, profile))
+      .filter(
+        (j) =>
+          (includeApplied || !appliedIds.has(String(j.id))) &&
+          !storage.isJobBlockedOrHidden(j, settings) &&
+          isJobRealisticForProfile(j, profile, settings)
+      )
       .slice(0, 25);
     if (!realistic.length) {
       return { matches: [], model: getCachedModel(), scanned: 0 };
@@ -687,7 +795,7 @@ function registerIpcHandlers() {
     const { ranked, model } = await rankJobsWithAI(realistic, profile);
     const matches = ranked
       .map((r) => {
-        const job = realistic.find((j) => j.id === r.id);
+        const job = realistic.find((j) => String(j.id) === String(r.id));
         return job ? { job, score: r.score || 85, reason: r.reason || '' } : null;
       })
       .filter(Boolean);
@@ -696,12 +804,13 @@ function registerIpcHandlers() {
 
   ipcMain.handle('gemini:scan-training', async (_event, { regions = [] } = {}) => {
     const profile = storage.loadProfile();
+    const settings = storage.loadSettings();
     const [p1, p2] = await Promise.all([
       searchJobs({ regions, limit: 100, offset: 0 }),
       searchJobs({ regions, limit: 100, offset: 100 })
     ]);
     const allAds = deduplicateJobs([...p1.hits, ...p2.hits]).filter((j) =>
-      isJobRealisticForProfile(j, profile)
+      isJobRealisticForProfile(j, profile, settings)
     );
     const { questions, model } = await scanMissingQuestionsWithAI(allAds, profile);
     return { questions, model, scannedCount: allAds.length };
@@ -808,10 +917,10 @@ function registerIpcHandlers() {
     };
   });
 
-  ipcMain.handle('bot:apply-single', async (_event, { job, coverLetter, forceHeadless, forceShowBrowser, handover } = {}) => {
+  ipcMain.handle('bot:apply-single', async (_event, { job, coverLetter, cvProfileId = '', forceHeadless, forceShowBrowser, handover } = {}) => {
     const profile = storage.loadProfile();
     const settings = storage.loadSettings();
-    const cv = storage.ensureCvPdf(profile);
+    const resolvedCv = storage.resolveCvProfileForJob(profile, job, cvProfileId);
 
     const nameParts = String(profile.name || 'Kandidat').trim().split(/\s+/);
     const firstName = nameParts[0] || 'Kandidat';
@@ -832,7 +941,19 @@ function registerIpcHandlers() {
           ? true
           : !!settings.showBrowser;
 
-    const finalLetter = coverLetter || profile.letter || '';
+    const finalLetter = coverLetter || resolvedCv.letter || profile.letter || '';
+    const contactLine = [profile.city, profile.phone, profile.email].filter(Boolean).join('  •  ');
+    const todaySv = new Date().toLocaleDateString('sv-SE', { year: 'numeric', month: 'long', day: 'numeric' });
+    const subjectLine = [job?.headline, job?.employer?.name].filter(Boolean).join(' — ');
+    const letterPdfBase64 = createFormattedPdfBase64(finalLetter, {
+      header: {
+        applicantName: profile.name || '',
+        contactLine,
+        date: todaySv,
+        subject: subjectLine ? `Ansökan: ${subjectLine}` : 'Personligt brev'
+      }
+    });
+
     const payload = {
       url: applyUrl,
       jobTitle: job?.headline || '',
@@ -847,9 +968,9 @@ function registerIpcHandlers() {
       address: profile.address || '',
       profileLink: profile.link || '',
       coverLetter: finalLetter,
-      cvPdfPath: cv.filePath,
-      cvFileName: cv.name,
-      letterPdfBase64: createFormattedPdfBase64(finalLetter),
+      cvPdfPath: resolvedCv.cvFilePath,
+      cvFileName: resolvedCv.cvFileName,
+      letterPdfBase64,
       autoSubmit: isHandover ? false : !!settings.autoSubmit,
       handover: isHandover,
       headless: !showBrowser,
@@ -948,6 +1069,7 @@ function registerIpcHandlers() {
       } catch {}
     }
 
+    const jobDescSnippet = String(job?.description?.text || job?.description?.text_formatted || '').slice(0, 2200);
     const record = storage.upsertAppliedJob({
       jobId: job?.id || `job-${Date.now()}`,
       headline: job?.headline || 'Jobbannons',
@@ -957,6 +1079,10 @@ function registerIpcHandlers() {
       appliedAt: new Date().toISOString(),
       status,
       statusLabel: result.statusLabel,
+      pendingTest: !!result.pendingTest,
+      pendingTestUrl: result.pendingTestUrl || '',
+      cvProfileName: resolvedCv.name || 'Standard-CV',
+      jobDescription: jobDescSnippet,
       errorReason: ok || result.handoverCompleted ? '' : result.error || 'Boten kunde inte slutföra ansökan.',
       steps: result.steps || [],
       screenshotBase64: result.screenshotBase64 || '',
@@ -970,6 +1096,7 @@ function registerIpcHandlers() {
       ok,
       status,
       statusLabel: result.statusLabel,
+      pendingTest: !!result.pendingTest,
       errorReason: record.errorReason,
       requiresManual: !!result.requiresManual,
       handoverCompleted: !!result.handoverCompleted,

@@ -1,12 +1,22 @@
 // Atomic disk-backed persistence for PlatsSök AI Desktop
-// Stores profile (with optional OS-level safeStorage encryption for secrets),
-// application history, screenshots as separate JPEG files, CV PDF on disk, and UI/batch config.
+// Stores profile (with OS-level safeStorage encryption for secrets),
+// multi-CV profiles, application pipeline history, screenshots, CV PDFs, and UI/batch config.
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { createFormattedPdfBuffer } from './pdf-generator.js';
 
 export const DEFAULT_REGION_ID = 'oLT3_Q9p_3nn'; // Östergötlands län
+
+export const APPLICATION_STAGES = ['applied', 'test_pending', 'interview', 'offer', 'rejected'];
+
+export const STAGE_LABELS_SV = {
+  applied: 'Ansökt',
+  test_pending: 'Test väntar',
+  interview: 'Intervju',
+  offer: 'Erbjudande',
+  rejected: 'Avslag'
+};
 
 export const DEFAULT_CV_TEMPLATE = [
   'DITT NAMN',
@@ -75,6 +85,8 @@ export const DEFAULT_PROFILE = {
   shiftDaytime: 'Ja',
   shiftEvening: 'Ja',
   shiftWeekend: 'Ja',
+  activeCvProfileId: 'default',
+  cvProfiles: [],
   customQA: [
     { q: 'Kan du arbeta skift, kvällar och helger?', a: 'Ja' },
     { q: 'Har du arbetstillstånd i Sverige?', a: 'Ja' },
@@ -95,7 +107,10 @@ export const DEFAULT_SETTINGS = {
   homeCoords: null, // { query, lat, lon, label }
   hiddenJobIds: [],
   blockedEmployers: [],
+  customExcludeKeywords: [],
+  customIncludeKeywords: [],
   savedSearches: [],
+  lastSearch: null,
   seenRadarJobIds: [],
   lastRadarScanAt: null,
   autoConfig: {
@@ -103,6 +118,7 @@ export const DEFAULT_SETTINGS = {
     region: DEFAULT_REGION_ID,
     cat: '',
     radiusKm: 0,
+    maxCommuteMin: 0,
     published: 'all',
     limit: 5,
     delay: 4,
@@ -114,7 +130,7 @@ export const DEFAULT_SETTINGS = {
   windowBounds: null
 };
 
-const SECRET_FIELDS = ['apiKey', 'trafiklabApiKey', 'axfoodPassword', 'personalNumber'];
+export const SECRET_FIELDS = ['apiKey', 'trafiklabApiKey', 'axfoodPassword', 'personalNumber'];
 
 function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
@@ -138,6 +154,54 @@ function readJsonSafe(filePath, fallback = null) {
 
 function sanitizeId(id) {
   return String(id || 'item').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+}
+
+function csvCell(val) {
+  const s = String(val == null ? '' : val).replace(/\r?\n/g, ' ').trim();
+  if (/[;"\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+/**
+ * Generate a UTF-8 BOM semicolon-delimited CSV tailored for Swedish Excel
+ * and Arbetsförmedlingen Aktivitetsrapport.
+ */
+export function buildActivityReportCsv(appliedJobs = [], { month = '' } = {}) {
+  const monthPrefix = String(month || '').trim(); // e.g. "2026-12"
+  const rows = (Array.isArray(appliedJobs) ? appliedJobs : []).filter((item) => {
+    if (!item) return false;
+    if (monthPrefix) {
+      return String(item.appliedAt || '').startsWith(monthPrefix);
+    }
+    return true;
+  });
+
+  const header = ['Datum', 'Arbetsgivare', 'Tjänst', 'Ort', 'Bot-status', 'Steg', 'Anteckningar', 'Annons-URL'];
+  const lines = [header.join(';')];
+
+  for (const item of rows) {
+    const dateStr = item.appliedAt ? String(item.appliedAt).slice(0, 10) : '';
+    const stageKey = item.stage || (item.pendingTest ? 'test_pending' : 'applied');
+    const stageLabel = STAGE_LABELS_SV[stageKey] || 'Ansökt';
+    lines.push(
+      [
+        dateStr,
+        item.employer || '',
+        item.headline || '',
+        item.municipality || '',
+        item.statusLabel || item.status || '',
+        stageLabel,
+        item.notes || (item.pendingTest ? 'Väntande test/utvärdering' : ''),
+        item.url || ''
+      ]
+        .map(csvCell)
+        .join(';')
+    );
+  }
+
+  return '\uFEFF' + lines.join('\r\n') + '\r\n';
 }
 
 export class DesktopStorage {
@@ -192,7 +256,7 @@ export class DesktopStorage {
   loadProfile() {
     const raw = readJsonSafe(this.profileFile, null);
     if (!raw || typeof raw !== 'object') {
-      return { ...DEFAULT_PROFILE, customQA: [...DEFAULT_PROFILE.customQA] };
+      return { ...DEFAULT_PROFILE, cvProfiles: [], customQA: [...DEFAULT_PROFILE.customQA] };
     }
     const merged = { ...DEFAULT_PROFILE, ...raw };
     for (const field of SECRET_FIELDS) {
@@ -201,12 +265,20 @@ export class DesktopStorage {
     if (!Array.isArray(merged.customQA)) {
       merged.customQA = [...DEFAULT_PROFILE.customQA];
     }
+    if (!Array.isArray(merged.cvProfiles)) {
+      merged.cvProfiles = [];
+    }
+    if (!merged.activeCvProfileId) {
+      merged.activeCvProfileId = 'default';
+    }
     return merged;
   }
 
   saveProfile(profile) {
     const clean = { ...DEFAULT_PROFILE, ...(profile || {}) };
     if (!Array.isArray(clean.customQA)) clean.customQA = [];
+    if (!Array.isArray(clean.cvProfiles)) clean.cvProfiles = [];
+    if (!clean.activeCvProfileId) clean.activeCvProfileId = 'default';
     const toStore = { ...clean };
     for (const field of SECRET_FIELDS) {
       toStore[field] = this.encryptSecret(clean[field]);
@@ -246,6 +318,8 @@ export class DesktopStorage {
     };
     if (!Array.isArray(merged.hiddenJobIds)) merged.hiddenJobIds = [];
     if (!Array.isArray(merged.blockedEmployers)) merged.blockedEmployers = [];
+    if (!Array.isArray(merged.customExcludeKeywords)) merged.customExcludeKeywords = [];
+    if (!Array.isArray(merged.customIncludeKeywords)) merged.customIncludeKeywords = [];
     if (!Array.isArray(merged.savedSearches)) merged.savedSearches = [];
     if (!Array.isArray(merged.seenRadarJobIds)) merged.seenRadarJobIds = [];
     merged.hiddenJobIds = merged.hiddenJobIds.slice(0, 1000);
@@ -358,25 +432,71 @@ export class DesktopStorage {
     delete storedRecord.screenshotBase64;
     delete storedRecord.screenshot;
 
-    const idx = list.findIndex((x) => x.jobId === storedRecord.jobId);
+    const idx = list.findIndex((x) => String(x.jobId) === String(storedRecord.jobId));
+    const existing = idx >= 0 ? list[idx] : null;
+
+    // Preserve user stage/notes across retries, and auto-flag pendingTest -> 'test_pending'
+    const existingStage = existing?.stage || 'applied';
+    const nextStage = storedRecord.stage
+      ? storedRecord.stage
+      : storedRecord.pendingTest && existingStage === 'applied'
+        ? 'test_pending'
+        : existingStage;
+
+    const finalRecord = {
+      ...(existing || {}),
+      ...storedRecord,
+      stage: APPLICATION_STAGES.includes(nextStage) ? nextStage : 'applied',
+      notes: storedRecord.notes !== undefined ? storedRecord.notes : existing?.notes || '',
+      pendingTest: storedRecord.pendingTest !== undefined ? !!storedRecord.pendingTest : !!existing?.pendingTest,
+      pendingTestUrl: storedRecord.pendingTestUrl !== undefined ? storedRecord.pendingTestUrl : existing?.pendingTestUrl || '',
+      jobDescription: storedRecord.jobDescription || existing?.jobDescription || ''
+    };
+
     if (idx >= 0) {
-      list[idx] = { ...list[idx], ...storedRecord };
+      list[idx] = finalRecord;
     } else {
-      list.unshift(storedRecord);
+      list.unshift(finalRecord);
     }
     this.saveAppliedJobs(list);
-    return storedRecord;
+    return finalRecord;
+  }
+
+  updateAppliedJobMeta(jobId, patch = {}) {
+    const list = this.loadAppliedJobs();
+    const idx = list.findIndex((x) => String(x.jobId) === String(jobId));
+    if (idx < 0) return list;
+    const cur = list[idx];
+    const next = { ...cur };
+    if (patch.stage && APPLICATION_STAGES.includes(patch.stage)) {
+      next.stage = patch.stage;
+      if (patch.stage !== 'test_pending' && cur.pendingTest && patch.clearPendingTest !== false) {
+        next.pendingTest = false;
+      }
+    }
+    if (patch.notes !== undefined) {
+      next.notes = String(patch.notes || '').slice(0, 2000);
+    }
+    if (patch.pendingTest !== undefined) {
+      next.pendingTest = !!patch.pendingTest;
+    }
+    if (patch.interviewPrep !== undefined) {
+      next.interviewPrep = String(patch.interviewPrep || '').slice(0, 12000);
+    }
+    list[idx] = next;
+    this.saveAppliedJobs(list);
+    return list;
   }
 
   deleteAppliedJob(jobId) {
     const list = this.loadAppliedJobs();
-    const target = list.find((x) => x.jobId === jobId);
+    const target = list.find((x) => String(x.jobId) === String(jobId));
     if (target?.screenshotPath && fs.existsSync(target.screenshotPath)) {
       try {
         fs.unlinkSync(target.screenshotPath);
       } catch {}
     }
-    const next = list.filter((x) => x.jobId !== jobId);
+    const next = list.filter((x) => String(x.jobId) !== String(jobId));
     this.saveAppliedJobs(next);
     return next;
   }
@@ -393,7 +513,7 @@ export class DesktopStorage {
 
   getScreenshotBase64(jobId) {
     const list = this.loadAppliedJobs();
-    const item = list.find((x) => x.jobId === jobId);
+    const item = list.find((x) => String(x.jobId) === String(jobId));
     const p = item?.screenshotPath || path.join(this.screenshotsDir, `${sanitizeId(jobId)}.jpg`);
     if (p && fs.existsSync(p)) {
       return fs.readFileSync(p).toString('base64');
@@ -459,13 +579,179 @@ export class DesktopStorage {
     };
   }
 
-  exportBackup() {
+  // ==================== MULTI-CV PROFILES ====================
+  listCvProfiles(profileOverride = null) {
+    const profile = profileOverride || this.loadProfile();
+    const primaryCv = this.ensureCvPdf(profile);
+    const primaryEntry = {
+      id: 'default',
+      name: 'Standard-CV',
+      keywords: [],
+      cvSummary: profile.cvSummary || DEFAULT_CV_TEMPLATE,
+      letter: profile.letter || DEFAULT_LETTER_TEMPLATE,
+      cvFileName: primaryCv.name,
+      cvFilePath: primaryCv.filePath,
+      cvSizeKb: primaryCv.sizeKb,
+      cvIsDefault: primaryCv.isDefault,
+      isPrimary: true
+    };
+
+    const extras = (Array.isArray(profile.cvProfiles) ? profile.cvProfiles : [])
+      .filter((p) => p && p.id && p.id !== 'default')
+      .map((p) => {
+        const hasFile = p.cvFilePath && fs.existsSync(p.cvFilePath);
+        const sizeKb = hasFile ? Math.max(1, Math.round(fs.statSync(p.cvFilePath).size / 1024)) : primaryCv.sizeKb;
+        return {
+          id: String(p.id),
+          name: String(p.name || 'Extra CV-profil').trim().slice(0, 60),
+          keywords: Array.isArray(p.keywords)
+            ? p.keywords.map((k) => String(k).trim()).filter(Boolean)
+            : String(p.keywords || '')
+                .split(/[,;\n]+/)
+                .map((k) => k.trim())
+                .filter(Boolean),
+          cvSummary: p.cvSummary || profile.cvSummary || DEFAULT_CV_TEMPLATE,
+          letter: p.letter || profile.letter || DEFAULT_LETTER_TEMPLATE,
+          cvFileName: hasFile ? p.cvFileName || path.basename(p.cvFilePath) : primaryCv.name,
+          cvFilePath: hasFile ? p.cvFilePath : primaryCv.filePath,
+          cvSizeKb: sizeKb,
+          cvIsDefault: !hasFile,
+          isPrimary: false
+        };
+      });
+
+    return [primaryEntry, ...extras];
+  }
+
+  saveCvProfile(entry = {}) {
+    const profile = this.loadProfile();
+    const id = entry.id && entry.id !== 'default' ? sanitizeId(entry.id) : `cvp_${Date.now().toString(36)}`;
+    const cleanKeywords = Array.isArray(entry.keywords)
+      ? entry.keywords.map((k) => String(k).trim()).filter(Boolean)
+      : String(entry.keywords || '')
+          .split(/[,;\n]+/)
+          .map((k) => k.trim())
+          .filter(Boolean);
+
+    const list = Array.isArray(profile.cvProfiles) ? [...profile.cvProfiles] : [];
+    const idx = list.findIndex((p) => p.id === id);
+    const existing = idx >= 0 ? list[idx] : {};
+
+    const nextEntry = {
+      id,
+      name: String(entry.name || existing.name || 'Ny CV-profil').trim().slice(0, 60),
+      keywords: cleanKeywords,
+      cvSummary: entry.cvSummary !== undefined ? String(entry.cvSummary) : existing.cvSummary || profile.cvSummary || '',
+      letter: entry.letter !== undefined ? String(entry.letter) : existing.letter || profile.letter || '',
+      cvFileName: existing.cvFileName || '',
+      cvFilePath: existing.cvFilePath || ''
+    };
+
+    if (idx >= 0) list[idx] = nextEntry;
+    else list.push(nextEntry);
+
+    const savedProfile = this.saveProfile({
+      ...profile,
+      cvProfiles: list.slice(0, 8),
+      activeCvProfileId: entry.makeActive ? id : profile.activeCvProfileId || 'default'
+    });
+    return { profile: savedProfile, cvProfiles: this.listCvProfiles(savedProfile), savedId: id };
+  }
+
+  uploadCvPdfForProfile(profileId, sourcePath, originalName) {
+    if (!profileId || profileId === 'default') {
+      const cv = this.saveUploadedCvPdf(sourcePath, originalName);
+      const profile = this.loadProfile();
+      return { profile, cv, cvProfiles: this.listCvProfiles(profile) };
+    }
+    const profile = this.loadProfile();
+    const list = Array.isArray(profile.cvProfiles) ? [...profile.cvProfiles] : [];
+    const idx = list.findIndex((p) => p.id === profileId);
+    if (idx < 0) {
+      throw new Error('Hittade inte CV-profilen.');
+    }
+    const destName = originalName || path.basename(sourcePath) || 'CV.pdf';
+    const destPath = path.join(this.cvDir, `profile-${sanitizeId(profileId)}.pdf`);
+    fs.copyFileSync(sourcePath, destPath);
+    list[idx] = { ...list[idx], cvFileName: destName, cvFilePath: destPath };
+    const savedProfile = this.saveProfile({ ...profile, cvProfiles: list });
+    return {
+      profile: savedProfile,
+      cv: this.ensureCvPdf(savedProfile),
+      cvProfiles: this.listCvProfiles(savedProfile)
+    };
+  }
+
+  deleteCvProfile(profileId) {
+    if (!profileId || profileId === 'default') {
+      const profile = this.loadProfile();
+      return { profile, cvProfiles: this.listCvProfiles(profile) };
+    }
+    const profile = this.loadProfile();
+    const list = Array.isArray(profile.cvProfiles) ? [...profile.cvProfiles] : [];
+    const target = list.find((p) => p.id === profileId);
+    if (target?.cvFilePath && target.cvFilePath.includes('profile-') && fs.existsSync(target.cvFilePath)) {
+      try {
+        fs.unlinkSync(target.cvFilePath);
+      } catch {}
+    }
+    const nextList = list.filter((p) => p.id !== profileId);
+    const nextActive = profile.activeCvProfileId === profileId ? 'default' : profile.activeCvProfileId || 'default';
+    const savedProfile = this.saveProfile({ ...profile, cvProfiles: nextList, activeCvProfileId: nextActive });
+    return { profile: savedProfile, cvProfiles: this.listCvProfiles(savedProfile) };
+  }
+
+  resolveCvProfileForJob(profile, job = null, preferredProfileId = '') {
+    const profiles = this.listCvProfiles(profile);
+    if (preferredProfileId) {
+      const explicit = profiles.find((p) => p.id === preferredProfileId);
+      if (explicit) return { ...explicit, matchMode: 'manual' };
+    }
+    if (job) {
+      const haystack = `${job.headline || ''} ${job.occupation?.label || ''} ${(job.description?.text || '').slice(0, 400)}`.toLowerCase();
+      let best = null;
+      let bestHits = 0;
+      for (const p of profiles) {
+        if (p.isPrimary || !p.keywords?.length) continue;
+        const hits = p.keywords.filter((kw) => kw.length >= 2 && haystack.includes(kw.toLowerCase())).length;
+        if (hits > bestHits) {
+          bestHits = hits;
+          best = p;
+        }
+      }
+      if (best) return { ...best, matchMode: 'auto' };
+    }
+    const active = profiles.find((p) => p.id === (profile?.activeCvProfileId || 'default')) || profiles[0];
+    return { ...active, matchMode: 'default' };
+  }
+
+  // ==================== SAFE BACKUP EXPORT / IMPORT ====================
+  exportBackup({ includeSecrets = false, includeCvPdf = true } = {}) {
+    const profile = this.loadProfile();
+    const exportProfile = { ...profile };
+    if (!includeSecrets) {
+      for (const field of SECRET_FIELDS) {
+        exportProfile[field] = '';
+      }
+    }
+
+    const cv = this.ensureCvPdf(profile);
+    let embeddedCv = null;
+    if (includeCvPdf && cv.filePath && !cv.isDefault && fs.existsSync(cv.filePath)) {
+      embeddedCv = {
+        name: cv.name,
+        base64: fs.readFileSync(cv.filePath).toString('base64')
+      };
+    }
+
     return {
       exportedAt: new Date().toISOString(),
-      appVersion: '4.0.0',
-      profile: this.loadProfile(),
+      appVersion: '4.7.0',
+      includesSecrets: !!includeSecrets,
+      profile: exportProfile,
       settings: this.loadSettings(),
-      appliedJobs: this.loadAppliedJobs()
+      appliedJobs: this.loadAppliedJobs(),
+      uploadedCv: embeddedCv
     };
   }
 
@@ -474,13 +760,30 @@ export class DesktopStorage {
       throw new Error('Ogiltig backup-fil.');
     }
     if (data.profile && typeof data.profile === 'object') {
-      this.saveProfile(data.profile);
+      const existing = this.loadProfile();
+      const mergedProfile = { ...data.profile };
+      // Preserve local secrets if backup was exported without secrets
+      for (const field of SECRET_FIELDS) {
+        if (!mergedProfile[field] && existing[field]) {
+          mergedProfile[field] = existing[field];
+        }
+      }
+      this.saveProfile(mergedProfile);
     }
     if (data.settings && typeof data.settings === 'object') {
       this.saveSettings(data.settings);
     }
     if (Array.isArray(data.appliedJobs)) {
       this.saveAppliedJobs(data.appliedJobs);
+    }
+    if (data.uploadedCv?.base64 && data.uploadedCv?.name) {
+      const destPath = path.join(this.cvDir, 'uploaded-cv.pdf');
+      fs.writeFileSync(destPath, Buffer.from(data.uploadedCv.base64, 'base64'));
+      writeJsonAtomic(this.cvMetaFile, {
+        name: String(data.uploadedCv.name).slice(0, 120),
+        filePath: destPath,
+        isDefault: false
+      });
     }
     return {
       profile: this.loadProfile(),

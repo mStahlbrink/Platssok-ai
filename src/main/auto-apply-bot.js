@@ -20,11 +20,17 @@ import { execFile } from 'node:child_process';
 import { chromium } from 'playwright';
 import { createFormattedPdfBuffer } from './pdf-generator.js';
 
-export const ENGINE_VERSION = '4.9';
+export const ENGINE_VERSION = '4.10';
 const JOB_TIMEOUT_MS = 60000;
 const MAX_WIZARD_STEPS = 5;
 const CONFIRM_RX =
   /tack för din ansökan|ansökan är skickad|din ansökan är inskickad|ansökan har skickats|din ansökan har skickats|ansökan har nu skickats|ansökan mottagen|din ansökan har mottagits|din ansökan har registrerats|vi har tagit emot din ansökan|du har redan sökt|thank you for applying|your application has been sent|application submitted|application received|already applied/i;
+const PENDING_TEST_RX =
+  /väntande utvärdering|genomför\s+test|slutföra utvärderingen|slutför\s+(ditt|dina|ett)?\s*test|arbetspsykologisk|personlighetstest|färdighetstest|pending assessment|complete\s+(your|the)?\s*assessment|take\s+(your|the)?\s*test/i;
+
+export function detectPendingAssessment(text) {
+  return PENDING_TEST_RX.test(String(text || ''));
+}
 const WIZARD_NEXT_RX = /^(nästa(\s+steg)?|fortsätt|gå\s+vidare|vidare|next(\s+step)?|continue|proceed)$/i;
 const SUBMIT_TEXT_RX =
   /^(skicka(\s+in)?(\s+ansökan)?|sök\s+tjänsten|slutför(\s+ansökan)?|spara\s+och\s+ansök|ansök(\s+nu)?|submit(\s+application)?|apply(\s+now)?)$/i;
@@ -2580,14 +2586,36 @@ export class AutoApplyEngine {
         if (this.sessionFile) {
           await context.storageState({ path: this.sessionFile }).catch(() => {});
         }
+        let pendingTest = false;
+        let pendingTestUrl = '';
+        if (confirmed || submitted) {
+          const postInfo = await page
+            .evaluate(() => {
+              const txt = document.body?.innerText || '';
+              const link = Array.from(document.querySelectorAll('a[href]')).find((a) =>
+                /genomför\s*test|utvärdering|assessment|start.*test/i.test((a.innerText || a.textContent || '').trim())
+              );
+              return { txt, testHref: link?.href || '' };
+            })
+            .catch(() => ({ txt: '', testHref: '' }));
+          if (detectPendingAssessment(postInfo.txt)) {
+            pendingTest = true;
+            pendingTestUrl = postInfo.testHref || page.url() || '';
+            pushStep('Obs: Arbetsgivaren väntar på att du genomför ett test/utvärdering');
+          }
+        }
         const shotBuf = await page.screenshot({ type: 'jpeg', quality: 60, timeout: 5000 }).catch(() => null);
 
         return {
           submitted,
           confirmed,
+          pendingTest,
+          pendingTestUrl,
           cancelled: false,
           statusLabel: confirmed
-            ? 'Bekräftad & skickad'
+            ? pendingTest
+              ? 'Bekräftad — Test väntar'
+              : 'Bekräftad & skickad'
             : submitted
               ? 'Skickad'
               : !payload.autoSubmit

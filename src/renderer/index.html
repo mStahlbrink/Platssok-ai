@@ -162,6 +162,10 @@
                   <span>Endast realistiska jobb (mitt CV)</span>
                 </label>
                 <label class="checkbox-label">
+                  <input type="checkbox" id="search-hide-applied">
+                  <span>Dölj redan sökta</span>
+                </label>
+                <label class="checkbox-label">
                   <input type="checkbox" id="search-remote">
                   <span>Endast distansarbete</span>
                 </label>
@@ -173,6 +177,11 @@
                   <option value="60">Max 60 min pendling</option>
                   <option value="90">Max 90 min pendling</option>
                 </select>
+                <select id="search-sort" class="select" style="width: auto; padding: 4px 10px; font-size: 12px;" aria-label="Sortera annonser">
+                  <option value="newest" selected>Sortera: Nyast först</option>
+                  <option value="commute">Sortera: Kortast pendling</option>
+                  <option value="deadline">Sortera: Sista dag snart</option>
+                </select>
                 <div id="active-chips" class="chips-row"></div>
               </div>
               <div class="row" style="gap: 6px;">
@@ -183,6 +192,8 @@
                 <button type="button" id="search-reset-btn" class="btn btn-ghost btn-xs">Rensa filter</button>
               </div>
             </div>
+
+            <div id="onboarding-banner" class="onboarding-banner hidden"></div>
 
             <div id="presets-bar" class="presets-row">
               <div id="preset-save-form" class="preset-save-inline hidden">
@@ -307,6 +318,8 @@
                   </button>
                 </div>
 
+                <div id="batch-preflight-bar" class="preflight-bar"></div>
+
                 <div class="grid-5" style="margin-bottom: 12px;">
                   <div>
                     <label for="auto-q" class="field-label">Sökord / yrke</label>
@@ -328,9 +341,23 @@
                     </select>
                   </div>
                   <div>
+                    <label for="auto-commute" class="field-label">Max pendlingstid</label>
+                    <select id="auto-commute" class="select">
+                      <option value="0" selected>Alla restider</option>
+                      <option value="20">Max 20 min</option>
+                      <option value="30">Max 30 min</option>
+                      <option value="45">Max 45 min</option>
+                      <option value="60">Max 60 min</option>
+                      <option value="90">Max 90 min</option>
+                    </select>
+                  </div>
+                  <div>
                     <label for="auto-cat" class="field-label">Yrkesområde</label>
                     <select id="auto-cat" class="select"></select>
                   </div>
+                </div>
+
+                <div class="grid-5" style="margin-bottom: 16px; align-items: end;">
                   <div>
                     <label for="auto-published" class="field-label">Publicerad</label>
                     <select id="auto-published" class="select">
@@ -340,33 +367,30 @@
                       <option value="1">Senaste 24 timmarna</option>
                     </select>
                   </div>
-                </div>
-
-                <div class="grid-4" style="margin-bottom: 16px; align-items: end;">
                   <div>
-                    <label for="auto-limit" class="field-label">Antal jobb per körning (1–20)</label>
+                    <label for="auto-limit" class="field-label">Antal jobb (1–20)</label>
                     <input type="number" id="auto-limit" class="input" min="1" max="20" value="5">
                   </div>
                   <div>
-                    <label for="auto-delay" class="field-label">Paus mellan jobb (sekunder)</label>
+                    <label for="auto-delay" class="field-label">Paus (sekunder)</label>
                     <input type="number" id="auto-delay" class="input" min="1" max="30" value="4">
                   </div>
                   <div>
-                    <label for="auto-min-score" class="field-label">AI Match-gräns (30–95%)</label>
+                    <label for="auto-min-score" class="field-label">AI Match-gräns (%)</label>
                     <input type="number" id="auto-min-score" class="input" min="30" max="95" value="70">
                   </div>
                   <div class="stack" style="gap: 6px; padding-bottom: 2px;">
                     <label class="checkbox-label">
                       <input type="checkbox" id="auto-ai-gate">
-                      <span>AI Match-spärr (betygsätt kön först)</span>
+                      <span>AI Match-spärr</span>
                     </label>
                     <label class="checkbox-label">
                       <input type="checkbox" id="auto-realistic" checked>
-                      <span>Endast realistiska jobb (mitt CV)</span>
+                      <span>Endast realistiska</span>
                     </label>
                     <label class="checkbox-label">
                       <input type="checkbox" id="auto-skip-applied" checked>
-                      <span>Hoppa över redan sökta &amp; e-postjobb</span>
+                      <span>Hoppa över sökta &amp; e-post</span>
                     </label>
                   </div>
                 </div>
@@ -392,7 +416,12 @@
                   <div class="card-header">
                     <div>
                       <h3 class="card-title">Jobb i kö</h3>
-                      <p class="card-subtitle">Klicka på "Förhandsgranska kö" för att se vilka annonser som matchar.</p>
+                      <p class="card-subtitle">Klicka på "Förhandsgranska kö" eller lägg till jobb från Sök jobb.</p>
+                    </div>
+                    <div class="row" style="gap: 5px;">
+                      <button type="button" id="batch-select-all-btn" class="btn btn-ghost btn-xs">Alla</button>
+                      <button type="button" id="batch-select-none-btn" class="btn btn-ghost btn-xs">Inga</button>
+                      <button type="button" id="batch-clear-queue-btn" class="btn btn-ghost btn-xs" style="color: var(--danger-text);">Rensa kö</button>
                     </div>
                   </div>
                   <div id="auto-preview-list" class="stack" style="gap: 8px; max-height: 440px; overflow-y: auto;">
@@ -421,23 +450,40 @@
             <div class="stack" style="max-width: 1120px; margin: 0 auto;">
               <div id="applied-stats" class="grid-4"></div>
 
-              <div class="card" style="padding: 12px 16px;">
+              <div class="card stack" style="padding: 12px 16px; gap: 10px;">
                 <div class="row-between">
                   <div class="row" style="gap: 6px;">
                     <button type="button" data-applied-filter="all" class="applied-filter-btn btn btn-primary btn-sm">Alla</button>
                     <button type="button" data-applied-filter="sent" class="applied-filter-btn btn btn-secondary btn-sm">Skickade</button>
-                    <button type="button" data-applied-filter="failed" class="applied-filter-btn btn btn-secondary btn-sm">Misslyckades / Åtgärd</button>
+                    <button type="button" data-applied-filter="test_pending" class="applied-filter-btn btn btn-secondary btn-sm">Test väntar</button>
+                    <button type="button" data-applied-filter="interview" class="applied-filter-btn btn btn-secondary btn-sm">Intervju / Erbjudande</button>
+                    <button type="button" data-applied-filter="failed" class="applied-filter-btn btn btn-secondary btn-sm">Misslyckades</button>
+                    <button type="button" data-applied-filter="manual" class="applied-filter-btn btn btn-secondary btn-sm">Manuell / BankID</button>
                   </div>
-                  <div class="row">
+                  <div class="row" style="gap: 6px;">
+                    <button type="button" id="export-activity-csv-btn" class="btn btn-secondary btn-sm" title="Exportera sökhistorik som CSV (Excel / Arbetsförmedlingen Aktivitetsrapport)">
+                      <span data-icon="fileSpreadsheet"></span>
+                      Aktivitetsrapport (.csv)
+                    </button>
                     <button type="button" id="retry-all-failed-btn" class="btn btn-accent-soft btn-sm">
                       <span data-icon="refresh"></span>
-                      Kör om alla misslyckade
+                      Kör om misslyckade
+                    </button>
+                    <button type="button" id="stop-retry-failed-btn" class="btn btn-danger btn-sm hidden">
+                      <span data-icon="stop"></span>
+                      Stoppa omkörning
                     </button>
                     <button type="button" id="clear-applied-btn" class="btn btn-danger-soft btn-sm">
                       <span data-icon="trash"></span>
                       Rensa historik
                     </button>
                   </div>
+                </div>
+                <div class="row" style="gap: 8px;">
+                  <input type="text" id="applied-search" class="input" style="flex: 1; min-width: 220px; padding: 6px 11px; font-size: 12.5px;" placeholder="Sök i sökta jobb (tjänst, arbetsgivare, ort eller anteckning)...">
+                  <select id="applied-csv-month" class="select" style="width: auto; padding: 6px 10px; font-size: 12px;" title="Månad för CSV-export">
+                    <option value="">CSV: Alla månader</option>
+                  </select>
                 </div>
               </div>
 
@@ -458,8 +504,9 @@
                   <button type="button" class="subtab-btn" data-subtab="engine">Motor &amp; Backup</button>
                 </div>
                 <button type="button" id="save-profile-btn" class="btn btn-success">
+                  <span id="unsaved-dot" class="unsaved-dot hidden" title="Osparade ändringar"></span>
                   <span data-icon="save"></span>
-                  Spara ändringar
+                  <span id="save-profile-label">Spara ändringar</span>
                 </button>
               </div>
 
@@ -529,7 +576,11 @@
                         <span data-icon="upload"></span>
                         Ladda upp egen PDF
                       </button>
-                      <button type="button" id="open-cv-pdf-btn" class="btn btn-accent-soft btn-sm">
+                      <button type="button" id="extract-cv-text-btn" class="btn btn-accent-soft btn-sm" title="Läser in texten från din uppladdade CV-PDF så Gemini-matchning och brev alltid stämmer med din PDF">
+                        <span data-icon="sparkles"></span>
+                        Läs in text från PDF
+                      </button>
+                      <button type="button" id="open-cv-pdf-btn" class="btn btn-secondary btn-sm">
                         <span data-icon="external"></span>
                         Öppna PDF
                       </button>
@@ -553,6 +604,32 @@
                     <label for="prof-notes" class="field-label">Extra instruktioner till Gemini (valfritt)</label>
                     <textarea id="prof-notes" rows="2" class="textarea" placeholder="T.ex. nämn alltid att jag kan börja omgående..."></textarea>
                   </div>
+                </div>
+
+                <div class="card stack">
+                  <div class="row-between">
+                    <div>
+                      <h3 class="card-title">Flera CV- &amp; Brevprofiler (valfritt)</h3>
+                      <p class="card-subtitle">Skapa extra profiler (t.ex. "Lager &amp; Logistik" eller "Kundtjänst") med nyckelord — boten väljer automatiskt rätt CV-PDF och brev per jobbannons.</p>
+                    </div>
+                  </div>
+                  <div class="grid-3">
+                    <div>
+                      <label for="cvp-name" class="field-label">Profilnamn</label>
+                      <input type="text" id="cvp-name" class="input" placeholder="T.ex. Lager &amp; Logistik">
+                    </div>
+                    <div>
+                      <label for="cvp-keywords" class="field-label">Auto-match nyckelord (kommaseparerat)</label>
+                      <input type="text" id="cvp-keywords" class="input" placeholder="lager, plock, pack, logistik, terminal">
+                    </div>
+                    <div style="display:flex;align-items:flex-end;">
+                      <button type="button" id="cvp-add-btn" class="btn btn-primary" style="width:100%;">
+                        <span data-icon="plus"></span>
+                        Skapa extra CV-profil
+                      </button>
+                    </div>
+                  </div>
+                  <div id="cv-profiles-list" class="stack" style="gap: 10px;"></div>
                 </div>
               </div>
 
@@ -764,6 +841,25 @@
                 <div class="card stack">
                   <div class="row-between">
                     <div>
+                      <h3 class="card-title">Anpassat CV-filter (Egna block- &amp; tillåtord)</h3>
+                      <p class="card-subtitle">Filtrera alltid bort roller du inte vill se (gäller i Sök jobb, Jobb-radar, AI Matchning och Auto-Ansökan).</p>
+                    </div>
+                  </div>
+                  <div class="grid-2">
+                    <div>
+                      <label for="filter-exclude-keywords" class="field-label">Filtrera alltid bort (kommaseparerat)</label>
+                      <input type="text" id="filter-exclude-keywords" class="input" placeholder="T.ex. telefonförsäljare, provision, fältförsäljning, natt">
+                    </div>
+                    <div>
+                      <label for="filter-include-keywords" class="field-label">Tillåt alltid dessa yrkesord (valfritt)</label>
+                      <input type="text" id="filter-include-keywords" class="input" placeholder="T.ex. koordinator, supporttekniker">
+                    </div>
+                  </div>
+                </div>
+
+                <div class="card stack">
+                  <div class="row-between">
+                    <div>
                       <h3 class="card-title">Dolda jobb &amp; Blockerade arbetsgivare</h3>
                       <p class="card-subtitle">Blockerade arbetsgivare och dolda annonser göms automatiskt i Sök jobb, Jobb-radar, AI Matchning och Auto-Ansökan.</p>
                     </div>
@@ -815,7 +911,7 @@
                 <div class="card stack">
                   <div class="card-header" style="margin-bottom: 0;">
                     <div>
-                      <h2 class="card-title">Inbyggd Auto-Apply Motor v4.9</h2>
+                      <h2 class="card-title">Inbyggd Auto-Apply Motor v4.10</h2>
                       <p class="card-subtitle">Stöder moderna ARIA/React-rullgardinsmenyer, flerstegsformulär (Varbi/ReachMee/Workday/Jobylon), Teamtailor, Hybrid Gemini och interaktiv handover.</p>
                     </div>
                     <span id="engine-settings-badge" class="badge badge-neutral">Kontrollerar...</span>
@@ -915,8 +1011,12 @@
                 <div class="card stack">
                   <div>
                     <h3 class="card-title">Säkerhet, Lagring &amp; Backup</h3>
-                    <p id="storage-info-text" class="card-subtitle">All data sparas lokalt i din Windows AppData-mapp.</p>
+                    <p id="storage-info-text" class="card-subtitle">All data sparas lokalt i din Windows AppData-mapp. Backup inkluderar ditt uppladdade PDF-CV och utelämnar känsliga nycklar som standard.</p>
                   </div>
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="backup-include-secrets">
+                    <span>Inkludera hemligheter i backup-filen (API-nyckel, lösenord, personnummer — lämna avstängd om filen ska lagras i molnet)</span>
+                  </label>
                   <div class="row">
                     <button type="button" id="export-backup-btn" class="btn btn-secondary">
                       <span data-icon="download"></span>
@@ -959,6 +1059,11 @@
         <div id="ai-modal-status" class="hidden"></div>
 
         <div id="ai-modal-steps" class="step-feed hidden"></div>
+
+        <div id="ai-cv-profile-wrap" class="row-between hidden" style="padding: 8px 10px; background: var(--bg-surface-2); border: 1px solid var(--border); border-radius: 10px;">
+          <label for="ai-cv-profile-select" class="field-label" style="margin: 0;">Aktiv CV-profil för denna ansökan</label>
+          <select id="ai-cv-profile-select" class="select" style="width: auto; min-width: 210px; padding: 5px 10px; font-size: 12px;"></select>
+        </div>
 
         <div>
           <div class="row-between" style="margin-bottom: 6px;">

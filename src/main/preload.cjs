@@ -8,10 +8,12 @@ contextBridge.exposeInMainWorld('platssokAPI', {
   openExternal: (url) => ipcRenderer.invoke('app:open-external', url),
   notify: (title, body) => ipcRenderer.invoke('app:notify', { title, body }),
 
-  // Storage: Profile, Settings, Applied History, CV PDF, Backup
+  // Storage: Profile, Settings, Applied History, CV PDFs, Backup
   loadState: () => ipcRenderer.invoke('storage:load-all'),
   saveProfile: (profile) => ipcRenderer.invoke('storage:save-profile', profile),
   saveSettings: (settings) => ipcRenderer.invoke('storage:save-settings', settings),
+  updateAppliedJobMeta: (args) => ipcRenderer.invoke('storage:update-applied-meta', args),
+  exportActivityCsv: (args) => ipcRenderer.invoke('applied:export-csv', args),
   deleteAppliedJob: (jobId) => ipcRenderer.invoke('storage:delete-applied', jobId),
   clearAppliedJobs: () => ipcRenderer.invoke('storage:clear-applied'),
   getScreenshot: (jobId) => ipcRenderer.invoke('storage:get-screenshot', jobId),
@@ -20,6 +22,13 @@ contextBridge.exposeInMainWorld('platssokAPI', {
   openCvPdf: () => ipcRenderer.invoke('cv:open'),
   resetCvPdf: () => ipcRenderer.invoke('cv:reset'),
   revealCvInFolder: () => ipcRenderer.invoke('cv:reveal-folder'),
+  extractCvText: (args) => ipcRenderer.invoke('cv:extract-text', args),
+
+  // Multi-CV Profiles
+  saveCvProfile: (entry) => ipcRenderer.invoke('cv:profiles-save', entry),
+  uploadCvPdfForProfile: (profileId) => ipcRenderer.invoke('cv:profiles-upload-pdf', profileId),
+  deleteCvProfile: (profileId) => ipcRenderer.invoke('cv:profiles-delete', profileId),
+  setActiveCvProfile: (profileId) => ipcRenderer.invoke('cv:profiles-set-active', profileId),
 
   // Email-only Job Application Helpers
   openEmailDraft: (args) => ipcRenderer.invoke('email:open-draft', args),
@@ -33,7 +42,7 @@ contextBridge.exposeInMainWorld('platssokAPI', {
   saveSearchPreset: (preset) => ipcRenderer.invoke('presets:save', preset),
   deleteSearchPreset: (presetId) => ipcRenderer.invoke('presets:delete', presetId),
 
-  exportBackup: () => ipcRenderer.invoke('backup:export'),
+  exportBackup: (opts) => ipcRenderer.invoke('backup:export', opts),
   importBackup: () => ipcRenderer.invoke('backup:import'),
 
   // Arbetsförmedlingen JobTech API, Commute & 24h Radar
@@ -46,7 +55,8 @@ contextBridge.exposeInMainWorld('platssokAPI', {
 
   // Gemini AI
   testGeminiKey: (apiKey) => ipcRenderer.invoke('gemini:test', apiKey),
-  tailorCoverLetter: (job) => ipcRenderer.invoke('gemini:tailor-letter', job),
+  tailorCoverLetter: (job, cvProfileId = '') => ipcRenderer.invoke('gemini:tailor-letter', { job, cvProfileId }),
+  generateInterviewPrep: (args) => ipcRenderer.invoke('gemini:interview-prep', args),
   runJobAgent: (opts) => ipcRenderer.invoke('gemini:rank-jobs', opts),
   scanTrainingQuestions: (opts) => ipcRenderer.invoke('gemini:scan-training', opts),
 

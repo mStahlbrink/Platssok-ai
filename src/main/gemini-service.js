@@ -1,4 +1,5 @@
 // Hardened Gemini AI Service — runs in main process (no CORS issues, API key stays private)
+import { extractTextFromPdfBufferFallback } from './pdf-generator.js';
 
 const PREFERRED_MODELS = [
   'gemini-3.5-flash-lite',
@@ -156,13 +157,17 @@ export function parseGeminiJson(text) {
   throw new Error('Kunde inte tolka JSON-svaret från Gemini.');
 }
 
-async function sendGenerateContent(prompt, expectJson, apiKey, modelName, useHeader, responseSchema = null) {
+async function sendGenerateContent(prompt, expectJson, apiKey, modelName, useHeader, responseSchema = null, inlineData = null) {
   const baseUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`;
   const url = useHeader ? baseUrl : `${baseUrl}?key=${encodeURIComponent(apiKey)}`;
   const headers = { 'Content-Type': 'application/json' };
   if (useHeader) headers['x-goog-api-key'] = apiKey;
 
-  const body = { contents: [{ parts: [{ text: prompt }] }] };
+  const parts = [{ text: prompt }];
+  if (inlineData && inlineData.mimeType && inlineData.data) {
+    parts.push({ inlineData: { mimeType: inlineData.mimeType, data: inlineData.data } });
+  }
+  const body = { contents: [{ parts }] };
   if (expectJson) {
     body.generationConfig = { responseMimeType: 'application/json' };
     if (responseSchema) {
@@ -245,7 +250,7 @@ async function discoverAvailableModel(apiKey) {
   }
 }
 
-export async function callGemini(prompt, { apiKey, expectJson = false, responseSchema = null } = {}) {
+export async function callGemini(prompt, { apiKey, expectJson = false, responseSchema = null, inlineData = null } = {}) {
   const key = cleanApiKey(apiKey);
   if (!key) {
     throw new Error(
@@ -268,7 +273,7 @@ export async function callGemini(prompt, { apiKey, expectJson = false, responseS
 
   for (const model of modelsToTry) {
     try {
-      const text = await sendGenerateContent(prompt, expectJson, key, model, useHeaderPrimary, responseSchema);
+      const text = await sendGenerateContent(prompt, expectJson, key, model, useHeaderPrimary, responseSchema, inlineData);
       cachedWorkingModel = model;
       return { text, model };
     } catch (err) {
@@ -276,7 +281,7 @@ export async function callGemini(prompt, { apiKey, expectJson = false, responseS
       if (err.status === 401 || err.status === 403) {
         // Try alternate auth mode once before failing
         try {
-          const textAlt = await sendGenerateContent(prompt, expectJson, key, model, !useHeaderPrimary, responseSchema);
+          const textAlt = await sendGenerateContent(prompt, expectJson, key, model, !useHeaderPrimary, responseSchema, inlineData);
           cachedWorkingModel = model;
           return { text: textAlt, model };
         } catch (altErr) {
@@ -290,7 +295,7 @@ export async function callGemini(prompt, { apiKey, expectJson = false, responseS
   const liveModel = await discoverAvailableModel(key);
   if (liveModel && !modelsToTry.includes(liveModel)) {
     try {
-      const text = await sendGenerateContent(prompt, expectJson, key, liveModel, useHeaderPrimary, responseSchema);
+      const text = await sendGenerateContent(prompt, expectJson, key, liveModel, useHeaderPrimary, responseSchema, inlineData);
       cachedWorkingModel = liveModel;
       return { text, model: liveModel };
     } catch (err) {
@@ -365,10 +370,12 @@ export function extractRecentOpenings(appliedJobs = [], currentEmployer = '') {
     .filter(Boolean);
 }
 
-export async function generateTailoredCoverLetter(job, profile, recentAppliedJobs = []) {
+export async function generateTailoredCoverLetter(job, profile, recentAppliedJobs = [], { cvProfile = null } = {}) {
   const desc = (job.description?.text || job.description?.text_formatted || '').slice(0, 2600);
   const qaText = (profile.customQA || []).map((x) => `- ${x.q}: ${x.a}`).join('\n');
   const recentOpenings = extractRecentOpenings(recentAppliedJobs, job.employer?.name || '');
+  const activeCvSummary = String(cvProfile?.cvSummary || profile.cvSummary || '').trim().slice(0, 1800);
+  const activeBaseLetter = String(cvProfile?.letter || profile.letter || '').trim();
 
   const prompt = [
     'Skriv ett personligt, trovärdigt och naturligt personligt brev för följande jobbannons.',
@@ -385,8 +392,12 @@ export async function generateTailoredCoverLetter(job, profile, recentAppliedJob
     `Extra anteckningar: ${profile.notes || 'Inga'}`,
     qaText ? `Sparade fakta:\n${qaText}` : '',
     '',
+    activeCvSummary
+      ? `SÖKANDENS CV (använd konkreta erfarenheter och styrkor härifrån — hitta aldrig på annat):\n${activeCvSummary}`
+      : '',
+    '',
     'GRUNDBREV (använd endast som ton- och fakta inspiration, kopiera inte rakt av):',
-    profile.letter || '',
+    activeBaseLetter,
     '',
     'JOBBANNONS:',
     `Titel: ${job.headline || ''}`,
@@ -399,7 +410,7 @@ export async function generateTailoredCoverLetter(job, profile, recentAppliedJob
     '',
     'STIL- & ANTI-KLYSCHAREGLER:',
     '- Skriv 3 korta, tydliga stycken (totalt 160–240 ord).',
-    '- Knyt konkret an till arbetsuppgifterna i annonsen och varför sökanden skulle trivas i just den här rollen.',
+    '- Knyt konkret an till arbetsuppgifterna i annonsen och relevanta delar ur sökandens CV.',
     '- ANVÄND ALDRIG utslitna floskler/AI-klyschor som: "spindeln i nätet", "brinner för", "många bollar i luften", "med stort intresse läste jag", "jag är övertygad om att", "passar som handen i handsken", "framåtlutad", "prestigelös", "min passion för", "en spännande möjlighet", "tillföra mervärde".',
     '- Hitta INTE på erfarenheter, utbildningar eller körkort som sökanden saknar.',
     '- Returnera ENDAST själva brevet utan rubriker, markdown eller extra kommentarer.'
@@ -434,13 +445,88 @@ export async function generateTailoredCoverLetter(job, profile, recentAppliedJob
     return { text, tailored: true, model, clichesDetected: cliches, error: '' };
   } catch (err) {
     return {
-      text: profile.letter || '',
+      text: activeBaseLetter,
       tailored: false,
       model: null,
       clichesDetected: [],
       error: err.message
     };
   }
+}
+
+export async function extractCvTextFromPdfWithAI(pdfBuffer, profile = {}) {
+  if (!pdfBuffer || !Buffer.isBuffer(pdfBuffer) || !pdfBuffer.length) {
+    return { ok: false, text: '', source: 'none', error: 'Ingen giltig PDF-fil hittades.' };
+  }
+  const key = cleanApiKey(profile?.apiKey);
+  if (key && pdfBuffer.length <= 12 * 1024 * 1024) {
+    try {
+      const prompt = [
+        'Extrahera all relevant CV-text från denna PDF som ren, strukturerad vanlig text (utan markdown-stjärnor eller extra kommentarer).',
+        'Behåll exakta arbetsgivare, roller, årtal, utbildningar, språk, körkort och färdigheter på originalspråket.',
+        'Formatera tydligt med enkla avsnittsrubriker (t.ex. PROFIL, ARBETSLIVSERFARENHET, UTBILDNING, KOMPETENSER & SPRÅK).'
+      ].join('\n');
+      const { text, model } = await callGemini(prompt, {
+        apiKey: key,
+        expectJson: false,
+        inlineData: { mimeType: 'application/pdf', data: pdfBuffer.toString('base64') }
+      });
+      if (text && text.trim().length >= 30) {
+        return { ok: true, text: text.trim(), source: model || 'gemini', error: '' };
+      }
+    } catch {
+      // Fall back to lightweight local stream parser below
+    }
+  }
+
+  const fallbackText = extractTextFromPdfBufferFallback(pdfBuffer);
+  if (fallbackText && fallbackText.length >= 25) {
+    return { ok: true, text: fallbackText, source: 'local-pdf', error: '' };
+  }
+  return {
+    ok: false,
+    text: '',
+    source: 'none',
+    error: key
+      ? 'Kunde inte extrahera text ur PDF-filen.'
+      : 'Lägg in din Gemini API-nyckel för att läsa in designade PDF-CV:n automatiskt.'
+  };
+}
+
+export async function generateInterviewPrepWithAI(appliedItem, profile = {}) {
+  const key = cleanApiKey(profile?.apiKey);
+  if (!key) {
+    throw new Error('Ingen Gemini API-nyckel angiven.');
+  }
+  const prompt = [
+    'Du är en erfaren svensk rekryterings- och intervjucoach. Skapa en konkret, praktisk intervjuförberedelse inför följande tjänst.',
+    '',
+    `TJÄNST: ${appliedItem?.headline || ''}`,
+    `ARBETSGIVARE: ${appliedItem?.employer || ''}`,
+    `ORT: ${appliedItem?.municipality || ''}`,
+    appliedItem?.pendingTest ? 'OBS: Arbetsgivaren har även ett webbtest/utvärdering kopplat till ansökan — ge 2 korta tips inför det!' : '',
+    '',
+    appliedItem?.jobDescription ? `ANNONSTEXT:\n${String(appliedItem.jobDescription).slice(0, 1800)}` : '',
+    '',
+    appliedItem?.coverLetter ? `PERSONLIGT BREV SOM SKICKADES:\n${String(appliedItem.coverLetter).slice(0, 1500)}` : '',
+    '',
+    `SÖKANDENS CV & FAKTA (${profile.license || 'Inget körkort'}, start: ${profile.startDate || 'Omgående'}):\n${String(profile.cvSummary || '').slice(0, 1500)}`,
+    '',
+    'STRUKTUR (på naturlig svenska, ren läsbar text utan markdown-tabeller):',
+    '1. KORT ÖVERBLICK — vad arbetsgivaren sannolikt letar efter mest i denna roll (3 punkter).',
+    '2. 5 TROLIGA INTERVJUFRÅGOR & FÖRSLAG PÅ SVAR — konkret anpassade till sökandens verkliga CV (hitta aldrig på erfarenhet).',
+    '3. MÖJLIGA FÖLJD- ELLER KUGGFRÅGOR — t.ex. luckor, pendlingsväg, skift eller erfarenhet och hur man svarar lugnt och ärligt.',
+    '4. 3 SMARTA FRÅGOR DU KAN STÄLLA TILL INTERVJUAREN — som visar genuint intresse.',
+    '5. SNABB CHECKLISTA INFÖR SAMTALET (2–3 korta punkter).'
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const { text, model } = await callGemini(prompt, {
+    apiKey: key,
+    expectJson: false
+  });
+  return { prepText: text.trim(), model };
 }
 
 export async function rankJobsWithAI(jobs, profile) {

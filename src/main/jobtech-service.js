@@ -1,5 +1,6 @@
 // Arbetsförmedlingen Official JobTech API Service
 import { haversineKm } from './geocoder.js';
+import { detectAtsPlatform } from './cv-filter.js';
 
 export const JOBTECH_SEARCH_API = 'https://jobsearch.api.jobtechdev.se/search';
 export const JOBTECH_TAXONOMY_FIELDS_API =
@@ -158,11 +159,14 @@ export async function searchJobs(opts = {}) {
       homePos && Array.isArray(coords) && coords.length >= 2
         ? haversineKm(homePos.lat, homePos.lon, coords[1], coords[0])
         : null;
-    return {
+    const applyMeta = classifyApplicationMethod(job);
+    const enriched = {
       ...job,
-      _applyMeta: classifyApplicationMethod(job),
+      _applyMeta: applyMeta,
       _distanceKm: distanceKm
     };
+    enriched._ats = detectAtsPlatform(enriched);
+    return enriched;
   });
   const totalAds = data.total?.value ?? hits.length;
   const totalVacancies =

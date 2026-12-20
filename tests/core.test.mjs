@@ -6,8 +6,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import http from 'node:http';
-import { createFormattedPdfBuffer, wrapTextToLines } from '../src/main/pdf-generator.js';
-import { isJobRealisticForProfile } from '../src/main/cv-filter.js';
+import {
+  createFormattedPdfBuffer,
+  wrapTextToLines,
+  extractTextFromPdfBufferFallback
+} from '../src/main/pdf-generator.js';
+import { isJobRealisticForProfile, detectAtsPlatform } from '../src/main/cv-filter.js';
 import { buildJobSearchParams, deduplicateJobs, classifyApplicationMethod } from '../src/main/jobtech-service.js';
 import { haversineKm } from '../src/main/geocoder.js';
 import { estimateTransitMinutes, fallbackCommuteFromCrowFlies } from '../src/main/commute-service.js';
@@ -26,9 +30,10 @@ import {
   matchSelectAnswer,
   matchCustomQAForOptions,
   makeShortName,
-  detectBrowserEngine
+  detectBrowserEngine,
+  detectPendingAssessment
 } from '../src/main/auto-apply-bot.js';
-import { DesktopStorage } from '../src/main/storage.js';
+import { DesktopStorage, buildActivityReportCsv } from '../src/main/storage.js';
 import { compareSemver } from '../src/main/semver.js';
 import {
   IssueReporter,
@@ -1336,4 +1341,133 @@ test('scoreBatchJobsWithAI and normalizeBatchJobScores always return IPC-safe sc
 
   const wrapped = normalizeBatchJobScores({ scores: [{ id: '404', score: 88, reason: 'Passar CV' }] });
   assert.deepEqual(wrapped, [{ id: '404', score: 88, reason: 'Passar CV' }]);
+});
+
+test('v4.7 styled cover letter PDF, fallback PDF text extraction, custom filter keywords & ATS platform detector work accurately', () => {
+  const styledPdf = createFormattedPdfBuffer('Hej!\n\nJag söker tjänsten i Östergötland med fokus på service och kassa.', {
+    header: {
+      applicantName: 'Anna Lindqvist',
+      contactLine: 'Linköping  •  070-123 45 67  •  anna@example.com',
+      date: '20 december 2026',
+      subject: 'Ansökan: Butikssäljare — Exempelbutiken AB'
+    }
+  });
+  const pdfLatin = styledPdf.toString('latin1');
+  assert.ok(pdfLatin.startsWith('%PDF-1.4'), 'Styled PDF must start with valid PDF header');
+  assert.ok(pdfLatin.includes('Anna Lindqvist'), 'Styled PDF must include applicant name in header');
+  assert.ok(pdfLatin.includes('re f'), 'Styled PDF must draw top accent bar');
+
+  const extracted = extractTextFromPdfBufferFallback(styledPdf);
+  assert.ok(extracted.includes('Anna Lindqvist'), 'Fallback PDF text extractor should recover header name');
+  assert.ok(extracted.includes('service och kassa'), 'Fallback PDF text extractor should recover body text');
+
+  // Custom exclude / include keywords
+  const salesJob = {
+    headline: 'Säljare till kundcenter',
+    description: { text: '100% provision och telefonförsäljning på fältet.' },
+    driving_license_required: false
+  };
+  assert.equal(isJobRealisticForProfile(salesJob, {}, { customExcludeKeywords: ['provision', 'telefonförsäljare'] }), false);
+  const coordJob = {
+    headline: 'Projektledare Event',
+    description: { text: 'Koordinera event för studenter.' },
+    driving_license_required: false
+  };
+  assert.equal(isJobRealisticForProfile(coordJob, {}, {}), false, 'Blocked by default title pattern');
+  assert.equal(
+    isJobRealisticForProfile(coordJob, {}, { customIncludeKeywords: ['projektledare'] }),
+    true,
+    'Custom include keyword should allow matching title'
+  );
+
+  // ATS platform detection
+  assert.equal(detectAtsPlatform({ application_details: { url: 'https://jobb.axfood.se/job/123' } }).id, 'successfactors');
+  assert.equal(detectAtsPlatform({ application_details: { url: 'https://karriar.firstcamp.se/jobs/123', email: '' }, _applyMeta: { type: 'web', url: 'https://firstcamp.teamtailor.com/jobs/1' } }).id, 'teamtailor');
+  assert.equal(detectAtsPlatform({ application_details: { url: 'https://sv.varbi.com/apply/123' } }).compat, 'handover');
+  assert.equal(detectAtsPlatform({ application_details: { email: 'hr@example.com' }, _applyMeta: { type: 'email', email: 'hr@example.com' } }).id, 'email');
+
+  // Pending assessment detector
+  assert.equal(detectPendingAssessment('Tack för din ansökan! Det finns väntande utvärderingar för denna kandidat. Genomför test'), true);
+  assert.equal(detectPendingAssessment('Tack för din ansökan! Vi återkommer inom kort.'), false);
+});
+
+test('v4.7 application pipeline stages, Aktivitetsrapport CSV, multi-CV profiles & safe backup work cleanly', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'platssok-v47-'));
+  try {
+    const store = new DesktopStorage(tmpDir);
+    store.saveProfile({
+      name: 'Anna Lindqvist',
+      email: 'anna@example.com',
+      apiKey: 'AIzaSyA12345678901234567890',
+      axfoodPassword: 'demo-password',
+      personalNumber: '19990101-1234',
+      cvSummary: 'Service och kassa i butik.',
+      letter: 'Hej! Standardbrev.'
+    });
+
+    // Pending test auto-sets stage -> test_pending and preserves user notes on update
+    const rec = store.upsertAppliedJob({
+      jobId: 'job-1',
+      headline: 'Butikssäljare',
+      employer: 'Exempelbutiken AB',
+      municipality: 'Linköping',
+      url: 'https://example.com/job/1',
+      appliedAt: '2026-12-20T08:00:00.000Z',
+      status: 'confirmed',
+      statusLabel: 'Bekräftad — Test väntar',
+      pendingTest: true
+    });
+    assert.equal(rec.stage, 'test_pending');
+
+    store.updateAppliedJobMeta('job-1', { stage: 'interview', notes: 'Intervju tisdag kl 14:00' });
+    const loaded = store.loadAppliedJobs();
+    assert.equal(loaded[0].stage, 'interview');
+    assert.equal(loaded[0].notes, 'Intervju tisdag kl 14:00');
+    assert.equal(loaded[0].pendingTest, false);
+
+    // CSV Aktivitetsrapport
+    const csv = buildActivityReportCsv(loaded, { month: '2026-12' });
+    assert.ok(csv.startsWith('\uFEFFDatum;Arbetsgivare;'), 'CSV must start with UTF-8 BOM and Swedish semicolon header');
+    assert.ok(csv.includes('Exempelbutiken AB;Butikssäljare;Linköping;'));
+    assert.ok(csv.includes(';Intervju;Intervju tisdag kl 14:00;'));
+    const emptyMonthCsv = buildActivityReportCsv(loaded, { month: '2025-01' });
+    assert.equal(emptyMonthCsv.trim().split('\n').length, 1, 'Non-matching month should contain only CSV header');
+
+    // Multi-CV profile auto-matching by keywords
+    const created = store.saveCvProfile({
+      name: 'Lager & Logistik',
+      keywords: 'lager, plock, pack, terminal',
+      cvSummary: 'Erfarenhet av lager och plock.',
+      letter: 'Hej! Jag söker lagerjobb.'
+    });
+    const fakePdfPath = path.join(tmpDir, 'lager-cv.pdf');
+    fs.writeFileSync(fakePdfPath, createFormattedPdfBuffer('Lager CV'));
+    store.uploadCvPdfForProfile(created.savedId, fakePdfPath, 'Lager_CV.pdf');
+
+    const profile = store.loadProfile();
+    const matchedWarehouse = store.resolveCvProfileForJob(profile, { headline: 'Lagerarbetare plock och pack' });
+    assert.equal(matchedWarehouse.name, 'Lager & Logistik');
+    assert.equal(matchedWarehouse.cvFileName, 'Lager_CV.pdf');
+    assert.equal(matchedWarehouse.matchMode, 'auto');
+
+    const matchedRetail = store.resolveCvProfileForJob(profile, { headline: 'Butikssäljare kassa' });
+    assert.equal(matchedRetail.id, 'default');
+
+    // Safe backup omits secrets by default, includes uploaded CV PDF, and preserves local secrets on import
+    const customMainPdf = path.join(tmpDir, 'main-cv.pdf');
+    fs.writeFileSync(customMainPdf, createFormattedPdfBuffer('Mitt eget CV'));
+    store.saveUploadedCvPdf(customMainPdf, 'Mitt_CV.pdf');
+
+    const safeBackup = store.exportBackup({ includeSecrets: false, includeCvPdf: true });
+    assert.equal(safeBackup.profile.apiKey, '', 'Safe backup must omit apiKey');
+    assert.equal(safeBackup.profile.axfoodPassword, '', 'Safe backup must omit axfoodPassword');
+    assert.equal(safeBackup.profile.personalNumber, '', 'Safe backup must omit personalNumber');
+    assert.equal(safeBackup.uploadedCv?.name, 'Mitt_CV.pdf', 'Backup should embed uploaded CV PDF');
+
+    const restored = store.importBackup(safeBackup);
+    assert.equal(restored.profile.apiKey, 'AIzaSyA12345678901234567890', 'Importing secret-free backup must keep existing local secrets');
+    assert.equal(store.ensureCvPdf(restored.profile).name, 'Mitt_CV.pdf');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
