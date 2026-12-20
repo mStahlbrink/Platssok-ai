@@ -612,9 +612,14 @@ function registerIpcHandlers() {
       try {
         const scored = await scoreBatchJobsWithAI(toScore, profile);
         aiModel = scored.model;
-        const scoreMap = new Map(scored.scores.map((s) => [s.id, s]));
+        const scoreList = Array.isArray(scored?.scores)
+          ? scored.scores
+          : scored?.scores instanceof Map
+            ? Array.from(scored.scores.entries()).map(([id, val]) => ({ id, ...val }))
+            : [];
+        const scoreMap = new Map(scoreList.map((s) => [String(s.id), s]));
         for (const job of annotated) {
-          const s = scoreMap.get(job.id);
+          const s = scoreMap.get(String(job.id));
           if (s) {
             job._aiScore = s.score;
             job._aiReason = s.reason;

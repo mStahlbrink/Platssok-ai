@@ -15,6 +15,8 @@ import { createApplicationEmlBuffer, buildGmailComposeUrl } from '../src/main/em
 import {
   parseGeminiJson,
   normalizeAiFormAnswers,
+  normalizeBatchJobScores,
+  scoreBatchJobsWithAI,
   detectCoverLetterCliches,
   extractRecentOpenings
 } from '../src/main/gemini-service.js';
@@ -1307,4 +1309,31 @@ test('AutoApplyEngine solves full SAP SuccessFactors Frågeformulär (94-country
   } finally {
     server.close();
   }
+});
+
+test('scoreBatchJobsWithAI and normalizeBatchJobScores always return IPC-safe score arrays', async () => {
+  const emptyRes = await scoreBatchJobsWithAI([], { apiKey: '' });
+  assert.ok(Array.isArray(emptyRes.scores), 'Empty batch must return an Array (never a Map)');
+  assert.deepEqual(emptyRes.scores, []);
+
+  const noKeyRes = await scoreBatchJobsWithAI([{ id: '101', headline: 'Butikssäljare' }], { apiKey: '' });
+  assert.ok(Array.isArray(noKeyRes.scores), 'Missing-key result must return an Array (never a Map)');
+  assert.ok(noKeyRes.error.includes('API-nyckel'));
+
+  const normalized = normalizeBatchJobScores([
+    { id: 101, score: 112.6, reason: '  Mycket bra matchning  ' },
+    { id: '101', score: 10, reason: 'Dubblett som ska ignoreras' },
+    { id: '202', score: -5, reason: 'Kräver B-körkort' },
+    { id: '303', score: 74.4, reason: 'Rimlig matchning' },
+    null,
+    { score: 50 }
+  ]);
+  assert.deepEqual(normalized, [
+    { id: '101', score: 100, reason: 'Mycket bra matchning' },
+    { id: '202', score: 0, reason: 'Kräver B-körkort' },
+    { id: '303', score: 74, reason: 'Rimlig matchning' }
+  ]);
+
+  const wrapped = normalizeBatchJobScores({ scores: [{ id: '404', score: 88, reason: 'Passar CV' }] });
+  assert.deepEqual(wrapped, [{ id: '404', score: 88, reason: 'Passar CV' }]);
 });

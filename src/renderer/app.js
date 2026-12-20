@@ -1246,6 +1246,23 @@ function renderBatchQueueList(headerBannerHtml = '') {
   });
 }
 
+function buildBatchScoreMap(scored) {
+  if (scored?.error) {
+    throw new Error(scored.error);
+  }
+  const raw = scored?.scores;
+  if (Array.isArray(raw)) {
+    return new Map(raw.map((s) => [String(s.id), s]));
+  }
+  if (raw instanceof Map) {
+    return new Map(Array.from(raw.entries()).map(([id, val]) => [String(id), { id: String(id), ...val }]));
+  }
+  if (raw && typeof raw === 'object') {
+    return new Map(Object.entries(raw).map(([id, val]) => [String(id), { id: String(id), ...val }]));
+  }
+  return new Map();
+}
+
 async function previewAutoJobs() {
   const listEl = $('auto-preview-list');
   if (!listEl) return;
@@ -1283,16 +1300,25 @@ async function previewAutoJobs() {
       listEl.innerHTML = `<div style="font-size:12.5px;color:var(--text-secondary);">Betygsätter ${slice.length} annonser mot ditt CV med Gemini AI (gräns ${res.cfg.minMatchScore}%)...</div>`;
       try {
         const scored = await api.scoreBatchJobs(slice);
-        aiModel = scored.model || 'Gemini';
-        scoreMap = new Map((scored.scores || []).map((s) => [s.id, s]));
+        aiModel = scored?.model || 'Gemini';
+        scoreMap = buildBatchScoreMap(scored);
       } catch (err) {
         showToast(`AI Match-spärr kunde inte köras (${err.message}) — visar kön utan poäng.`, 'warn');
       }
     }
 
+    const orderedSlice =
+      scoreMap.size > 0
+        ? [...slice].sort((a, b) => {
+            const sa = scoreMap.get(String(a.id))?.score ?? -1;
+            const sb = scoreMap.get(String(b.id))?.score ?? -1;
+            return sb - sa;
+          })
+        : slice;
+
     let checkedSoFar = 0;
-    state.batchQueue = slice.map((j) => {
-      const s = scoreMap.get(j.id);
+    state.batchQueue = orderedSlice.map((j) => {
+      const s = scoreMap.get(String(j.id));
       const hasScore = typeof s?.score === 'number';
       let checked = true;
       if (res.cfg.useAiGate && hasScore) {
@@ -1362,11 +1388,13 @@ async function runBatchAutoApplications() {
         appendAutoLog(`Kör AI Match-spärr (≥${cfg.minMatchScore}%) på ${pool.length} annonser...`);
         try {
           const scored = await api.scoreBatchJobs(pool);
-          const map = new Map((scored.scores || []).map((s) => [s.id, s]));
-          candidates = pool.filter((j) => {
-            const s = map.get(j.id);
-            return !s || s.score >= cfg.minMatchScore;
-          });
+          const map = buildBatchScoreMap(scored);
+          candidates = pool
+            .filter((j) => {
+              const s = map.get(String(j.id));
+              return !s || s.score >= cfg.minMatchScore;
+            })
+            .sort((a, b) => (map.get(String(b.id))?.score ?? -1) - (map.get(String(a.id))?.score ?? -1));
           appendAutoLog(`AI Match-spärr godkände ${candidates.length} av ${pool.length} annonser.`);
         } catch (err) {
           appendAutoLog(`Obs: AI Match-spärr misslyckades (${err.message}), fortsätter utan poänggräns.`);

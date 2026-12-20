@@ -472,13 +472,36 @@ export async function rankJobsWithAI(jobs, profile) {
   return { ranked: parsed, model };
 }
 
+export function normalizeBatchJobScores(parsed) {
+  const list = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === 'object' && Array.isArray(parsed.scores)
+      ? parsed.scores
+      : [];
+  const seen = new Set();
+  const scores = [];
+  for (const item of list) {
+    if (!item || item.id === undefined || item.id === null) continue;
+    const id = String(item.id).trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const num = Math.max(0, Math.min(100, Math.round(Number(item.score) || 0)));
+    scores.push({
+      id,
+      score: num,
+      reason: String(item.reason || '').replace(/\s+/g, ' ').trim().slice(0, 140)
+    });
+  }
+  return scores;
+}
+
 export async function scoreBatchJobsWithAI(jobs, profile) {
   if (!Array.isArray(jobs) || !jobs.length) {
-    return { scores: new Map(), model: null, error: '' };
+    return { scores: [], model: null, error: '' };
   }
-  const key = cleanApiKey(profile.apiKey);
+  const key = cleanApiKey(profile?.apiKey);
   if (!key) {
-    return { scores: new Map(), model: null, error: 'Ingen Gemini API-nyckel angiven.' };
+    return { scores: [], model: null, error: 'Ingen Gemini API-nyckel angiven.' };
   }
 
   const compact = jobs.slice(0, 25).map((j) => ({
@@ -502,6 +525,7 @@ export async function scoreBatchJobsWithAI(jobs, profile) {
     '- 60–79: Rimlig matchning men viss osäkerhet (t.ex. önskvärd erfarenhet eller lite längre pendlingsavstånd).',
     '- 0–59: Dålig matchning (kräver körkort/truckkort/högskoleutbildning/senior erfarenhet som saknas, eller helt fel bransch).',
     '- Returnera en bedömning för VARJE jobb-ID i listan med kort svensk motivering (max 12 ord).',
+    '- Returnera ENDAST en JSON-array på formatet: [{"id":"...","score":85,"reason":"Kort motivering på svenska"}]',
     '',
     `JOBB (JSON):\n${JSON.stringify(compact)}`
   ].join('\n');
@@ -526,18 +550,16 @@ export async function scoreBatchJobsWithAI(jobs, profile) {
       responseSchema: schema
     });
     const parsed = parseGeminiJson(text);
-    const scores = new Map();
-    for (const item of Array.isArray(parsed) ? parsed : []) {
-      if (!item || !item.id) continue;
-      const num = Math.max(0, Math.min(100, Math.round(Number(item.score) || 0)));
-      scores.set(String(item.id), {
-        score: num,
-        reason: String(item.reason || '').slice(0, 140)
-      });
-    }
-    return { scores, model, error: '' };
+    return { scores: normalizeBatchJobScores(parsed), model, error: '' };
   } catch (err) {
-    return { scores: new Map(), model: null, error: err.message };
+    // Retry once without schema in case a fallback model rejects responseSchema
+    try {
+      const { text, model } = await callGemini(prompt, { apiKey: key, expectJson: true });
+      const parsed = parseGeminiJson(text);
+      return { scores: normalizeBatchJobScores(parsed), model, error: '' };
+    } catch (retryErr) {
+      return { scores: [], model: null, error: retryErr.message || err.message };
+    }
   }
 }
 
