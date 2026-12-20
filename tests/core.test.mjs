@@ -918,3 +918,126 @@ test('AutoApplyEngine solves modern ARIA / React-Select custom role="combobox" d
     server.close();
   }
 });
+
+test('AutoApplyEngine handles Axfood/SuccessFactors hidden inputs before #username and cleanly detects Varbi Turnstile & login walls', async (t) => {
+  if (!detectBrowserEngine().available) {
+    t.skip('No local Chromium/Edge/Chrome available in this environment');
+    return;
+  }
+
+  // Simulates City Gross / Axfood SAP SuccessFactors login page with hidden isInternalUser/career_email_url inputs before visible #username
+  const sfLoginHtml = `<!DOCTYPE html>
+  <html lang="sv"><body>
+    <h1>Kandidatprofil: Logga in</h1>
+    <p>Har du en kandidatprofil? Skapa en kandidatprofil för att söka lediga jobb inom Axfoodkoncernen.</p>
+    <form id="sf-login">
+      <input type="hidden" name="isInternalUser" id="isInternalUser" value="false" />
+      <input type="hidden" name="career_email_url" id="career_email_url" value="" />
+      <label for="username">E-post:*</label>
+      <input type="text" name="username" id="username" />
+      <label for="password">Lösenord:*</label>
+      <input type="password" name="password" id="password" />
+      <input type="button" id="show_button" value="Visa" />
+      <button type="submit">Logga in</button>
+    </form>
+    <div id="app-wrap" style="display:none">
+      <form id="sf-app">
+        <input type="text" name="first_name" placeholder="Förnamn" />
+        <input type="email" name="email" placeholder="E-post" />
+        <textarea name="cover_letter" placeholder="Personligt brev"></textarea>
+        <label><input type="checkbox" id="gdpr" required /> Jag godkänner integritetspolicy *</label>
+        <button type="submit">Skicka ansökan</button>
+      </form>
+      <div id="sf-done"></div>
+    </div>
+    <script>
+      document.getElementById('sf-login').addEventListener('submit', (e) => {
+        e.preventDefault();
+        if (document.getElementById('username').value === 'anna@example.com' && document.getElementById('password').value === 'secret123') {
+          document.getElementById('sf-login').style.display = 'none';
+          document.getElementById('app-wrap').style.display = 'block';
+        }
+      });
+      document.getElementById('sf-app').addEventListener('submit', (e) => {
+        e.preventDefault();
+        if (document.getElementById('gdpr').checked) {
+          document.getElementById('sf-done').innerText = 'Tack för din ansökan!';
+        }
+      });
+    </script>
+  </body></html>`;
+
+  // Simulates Varbi login page with closed-Shadow-DOM Cloudflare Turnstile (cf-turnstile-response hidden input)
+  const varbiHtml = `<!DOCTYPE html>
+  <html lang="en"><body>
+    <h2>Log in to your Varbi account</h2>
+    <form id="varbi-login">
+      <input type="text" name="username" id="username" placeholder="Write your e-mail address here" />
+      <input type="password" name="password" id="inputPassword" placeholder="Password" />
+      <input type="hidden" name="cf-turnstile-response" id="cf-chl-widget-response" value="" />
+      <button type="submit" id="candidate-login-submit-btn">Log in to your Varbi account</button>
+    </form>
+  </body></html>`;
+
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(req.url?.includes('varbi') ? varbiHtml : sfLoginHtml);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const engine = new AutoApplyEngine(null);
+
+  try {
+    // Scenario 1: Axfood/SuccessFactors WITH credentials logs in cleanly past hidden inputs and submits!
+    const resOk = await engine.run({
+      url: `http://127.0.0.1:${port}/axfood`,
+      firstName: 'Anna',
+      lastName: 'Lindqvist',
+      fullName: 'Anna Lindqvist',
+      applicantEmail: 'anna@example.com',
+      coverLetter: 'Hej! Jag söker tjänsten hos City Gross.',
+      axfoodEmail: 'anna@example.com',
+      axfoodPassword: 'secret123',
+      autoSubmit: true,
+      headless: true,
+      facts: {},
+      customQA: []
+    });
+    assert.equal(resOk.confirmed, true, `Expected Axfood login + submit, got: ${resOk.error} | steps: ${(resOk.steps || []).join(' -> ')}`);
+
+    // Scenario 2: Axfood/SuccessFactors WITHOUT credentials stops cleanly as login wall (requiresManual: true)
+    const resNoCreds = await engine.run({
+      url: `http://127.0.0.1:${port}/axfood`,
+      firstName: 'Anna',
+      fullName: 'Anna Lindqvist',
+      applicantEmail: 'anna@example.com',
+      coverLetter: 'Hej!',
+      axfoodEmail: '',
+      axfoodPassword: '',
+      autoSubmit: true,
+      headless: true,
+      facts: {},
+      customQA: []
+    });
+    assert.equal(resNoCreds.requiresManual, true);
+    assert.equal(resNoCreds.statusLabel, 'Kräver inloggning');
+    assert.ok(resNoCreds.error.includes('Axfood'));
+
+    // Scenario 3: Varbi with Cloudflare Turnstile (cf-turnstile-response) stops cleanly as manual gate
+    const resVarbi = await engine.run({
+      url: `http://127.0.0.1:${port}/varbi`,
+      firstName: 'Anna',
+      fullName: 'Anna Lindqvist',
+      applicantEmail: 'anna@example.com',
+      coverLetter: 'Hej!',
+      autoSubmit: true,
+      headless: true,
+      facts: {},
+      customQA: []
+    });
+    assert.equal(resVarbi.requiresManual, true);
+    assert.ok(/CAPTCHA|Cloudflare/i.test(resVarbi.error));
+  } finally {
+    server.close();
+  }
+});

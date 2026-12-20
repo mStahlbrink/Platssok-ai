@@ -20,7 +20,7 @@ import { execFile } from 'node:child_process';
 import { chromium } from 'playwright';
 import { createFormattedPdfBuffer } from './pdf-generator.js';
 
-export const ENGINE_VERSION = '4.6';
+export const ENGINE_VERSION = '4.7';
 const JOB_TIMEOUT_MS = 60000;
 const MAX_WIZARD_STEPS = 5;
 const CONFIRM_RX =
@@ -310,53 +310,130 @@ function writeTempFiles(payload) {
 
 async function detectManualGate(page) {
   try {
+    // Check frame URLs directly so closed-Shadow-DOM widgets (e.g. Cloudflare Turnstile on Varbi) are always caught
+    const captchaFrameUrl = page
+      .frames()
+      .some((f) => /challenges\.cloudflare\.com|\/turnstile\/|recaptcha\/api2|hcaptcha\.com/i.test(f.url() || ''));
+
     const info = await page.evaluate(() => {
       const text = (document.body?.innerText || '').toLowerCase();
       const hasBankId =
         /\b(mobilt bankid|logga in med bankid|öppna bankid|skanna qr-koden med bankid)\b/i.test(text);
-      const hasCaptchaFrame = Boolean(
+      const hasCaptchaDom = Boolean(
         document.querySelector(
-          'iframe[src*="recaptcha" i], iframe[src*="hcaptcha" i], iframe[src*="challenges.cloudflare.com" i], .g-recaptcha, .h-captcha, .cf-turnstile'
+          'iframe[src*="recaptcha" i], iframe[src*="hcaptcha" i], iframe[src*="challenges.cloudflare.com" i], input[name="cf-turnstile-response"], input[name="g-recaptcha-response"], input[name="h-captcha-response"], .g-recaptcha, .h-captcha, .cf-turnstile'
         )
       );
       const hasCaptchaText =
         /\b(verify you are human|bekräfta att du inte är en robot|i'm not a robot|jag är inte en robot|checking your browser)\b/i.test(
           text
         );
-      return { hasBankId, hasCaptcha: hasCaptchaFrame || hasCaptchaText };
+      return { hasBankId, hasCaptcha: hasCaptchaDom || hasCaptchaText };
     });
-    if (info.hasBankId) return 'Sidan kräver BankID — öppna annonsen manuellt för att slutföra.';
-    if (info.hasCaptcha) return 'Sidan har en CAPTCHA / robotkontroll — öppna annonsen manuellt för att slutföra.';
+    if (info.hasBankId) {
+      return 'Sidan kräver BankID — klicka "Fyll i & låt mig slutföra" för att logga in manuellt.';
+    }
+    if (captchaFrameUrl || info.hasCaptcha) {
+      return 'Sidan har en CAPTCHA / Cloudflare-kontroll — klicka "Fyll i & låt mig slutföra" för att slutföra manuellt.';
+    }
   } catch {}
   return null;
 }
 
 async function handleAxfoodLogin(page, payload, pushStep) {
-  if (!payload.axfoodEmail || !payload.axfoodPassword) return;
-  const bodyText = await page.evaluate(() => document.body?.innerText || '').catch(() => '');
-  if (!/kandidatprofil:\s*logga in|har du en kandidatprofil|logga in/i.test(bodyText)) return;
+  const hasCreds = Boolean(payload.axfoodEmail && payload.axfoodPassword);
+  if (!hasCreds) return { attempted: false, loggedIn: false };
 
-  const passInput = page.locator('input[type="password"]').first();
-  if (!(await passInput.isVisible().catch(() => false))) return;
+  for (const frame of page.frames()) {
+    if (isTrackerFrameUrl(frame.url())) continue;
+    const bodyText = await frame.evaluate(() => document.body?.innerText || '').catch(() => '');
+    const frameUrl = (frame.url() || '').toLowerCase();
+    const isAxfoodOrSf =
+      /successfactors\.eu|axfood|citygross|willys|hemkop/i.test(frameUrl) ||
+      /kandidatprofil:\s*logga in|har du en kandidatprofil|axfoodkoncernen/i.test(bodyText);
+    if (!isAxfoodOrSf) continue;
 
-  const emailInput = page
-    .locator(
-      'input[type="email"], input[name*="user" i], input[name*="mail" i], input[id*="user" i], input[id*="mail" i], input[type="text"]'
-    )
-    .first();
+    const passInput = frame.locator('input[type="password"]:visible').first();
+    if (!(await passInput.isVisible().catch(() => false))) continue;
 
-  if (await emailInput.isVisible().catch(() => false)) {
+    // Crucial: match ONLY visible non-hidden inputs (SuccessFactors places hidden inputs like name="isInternalUser" before #username!)
+    const emailInput = frame
+      .locator(
+        'input[type="email"]:visible, input[type="text"][name*="user" i]:visible, input[type="text"][id*="user" i]:visible, input[type="text"][name*="mail" i]:visible, input[type="text"][id*="mail" i]:visible, input[type="text"]:visible'
+      )
+      .first();
+
+    if (!(await emailInput.isVisible().catch(() => false))) continue;
+
     await emailInput.fill(payload.axfoodEmail, { timeout: 3000 }).catch(() => {});
     await passInput.fill(payload.axfoodPassword, { timeout: 3000 }).catch(() => {});
-    const loginBtn = page
-      .locator('button:has-text("Logga in"), input[type="submit"][value*="Logga in" i], button[type="submit"]')
+
+    const loginBtn = frame
+      .locator(
+        'button:has-text("Logga in"):visible, button[type="submit"]:visible, input[type="submit"][value*="Logga in" i]:visible, input[type="button"][value*="Logga in" i]:visible'
+      )
       .first();
     if (await loginBtn.isVisible().catch(() => false)) {
       await loginBtn.click({ timeout: 3000 }).catch(() => {});
-      await page.waitForTimeout(2500);
-      pushStep('Loggade in på Axfood / kandidatprofil');
+      await page.waitForLoadState('domcontentloaded', { timeout: 6000 }).catch(() => {});
+      await page.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => {});
+      await page.waitForTimeout(1500);
+      const stillOnLogin = await frame.locator('input[type="password"]:visible').first().isVisible().catch(() => false);
+      if (!stillOnLogin) {
+        pushStep('Loggade in på Axfood / kandidatprofil');
+        return { attempted: true, loggedIn: true };
+      }
+      pushStep('Axfood-inloggningen nekades eller krävde komplettering');
+      return { attempted: true, loggedIn: false };
     }
   }
+  return { attempted: false, loggedIn: false };
+}
+
+async function detectLoginWall(page, { attemptedAxfoodLogin = false, hasAxfoodCreds = false } = {}) {
+  try {
+    const url = (page.url() || '').toLowerCase();
+    for (const frame of page.frames()) {
+      if (isTrackerFrameUrl(frame.url())) continue;
+      const state = await frame
+        .evaluate(() => {
+          const isVis = (el) => {
+            const r = el.getBoundingClientRect();
+            const s = window.getComputedStyle(el);
+            return (r.width > 0 || r.height > 0) && s.display !== 'none' && s.visibility !== 'hidden';
+          };
+          const hasVisiblePassword = Array.from(document.querySelectorAll('input[type="password"]')).some(isVis);
+          if (!hasVisiblePassword) return null;
+          const hasAppFormInputs = Array.from(document.querySelectorAll('input[type="file"], textarea')).some(isVis);
+          if (hasAppFormInputs) return null;
+          const text = (document.body?.innerText || '').toLowerCase();
+          const looksLikeLogin =
+            /kandidatprofil:\s*logga in|har du en kandidatprofil|log in to your|logga in|sign in|create a .*account|skapa en kandidatprofil|glömt lösenord|forgotten your password/i.test(
+              text
+            );
+          return looksLikeLogin ? { text } : null;
+        })
+        .catch(() => null);
+
+      if (!state) continue;
+
+      const isAxfood =
+        /successfactors\.eu|axfood|citygross/i.test(url) || /axfoodkoncernen|kandidatprofil:\s*logga in/i.test(state.text);
+      if (isAxfood) {
+        if (!hasAxfoodCreds) {
+          return 'Sidan kräver inloggning till Axfood kandidatprofil (City Gross/Willys/Hemköp). Fyll i din Axfood-inloggning under Inställningar → Formulär & AI-minne, eller klicka "Fyll i & låt mig slutföra".';
+        }
+        if (attemptedAxfoodLogin) {
+          return 'Inloggningen till Axfood (City Gross/Willys/Hemköp) misslyckades. Kontrollera din Axfood e-post och lösenord under Inställningar, eller använd "Fyll i & låt mig slutföra".';
+        }
+      }
+      if (/varbi\.com/i.test(url) || /varbi account/i.test(state.text)) {
+        return 'Arbetsgivaren använder Varbi och kräver inloggning — klicka "Fyll i & låt mig slutföra" för att logga in en gång så sparas din session.';
+      }
+      return 'Sidan kräver inloggning på arbetsgivarens karriärportal — klicka "Fyll i & låt mig slutföra" för att logga in en gång så sparas din session.';
+    }
+  } catch {}
+  return null;
 }
 
 async function fillSelectsDeterministic(frame, payload, pushStep) {
@@ -1793,11 +1870,13 @@ export class AutoApplyEngine {
           await page.waitForTimeout(500);
         }
 
+        let attemptedAxfoodLogin = false;
         for (let step = 0; step < 2; step++) {
           if (holder.cancelled) throw new Error('Avbruten av användaren.');
-          await handleAxfoodLogin(page, payload, pushStep);
+          const axRes = await handleAxfoodLogin(page, payload, pushStep);
+          if (axRes.attempted) attemptedAxfoodLogin = true;
           const inputCount = await page
-            .locator('input[type="email"], input[type="file"], textarea')
+            .locator('input[type="email"]:visible, input[type="file"]:visible, textarea:visible')
             .count()
             .catch(() => 0);
           if (inputCount >= 1) break;
@@ -1844,7 +1923,33 @@ export class AutoApplyEngine {
           };
         }
 
-        await handleAxfoodLogin(page, payload, pushStep);
+        const axPost = await handleAxfoodLogin(page, payload, pushStep);
+        if (axPost.attempted) attemptedAxfoodLogin = true;
+
+        const loginWallMsg = await detectLoginWall(page, {
+          attemptedAxfoodLogin,
+          hasAxfoodCreds: Boolean(payload.axfoodEmail && payload.axfoodPassword)
+        });
+        if (loginWallMsg) {
+          if (isHandover) {
+            return await finishInHandoverMode(
+              `${loginWallMsg} Fönstret hålls öppet tills du loggat in, skickat och stängt det.`
+            );
+          }
+          const shotBuf = await page.screenshot({ type: 'jpeg', quality: 55, timeout: 4000 }).catch(() => null);
+          return {
+            submitted: false,
+            confirmed: false,
+            requiresManual: true,
+            cancelled: false,
+            statusLabel: 'Kräver inloggning',
+            error: loginWallMsg,
+            steps,
+            unansweredQuestions,
+            formSnapshot: [],
+            screenshotBase64: shotBuf ? shotBuf.toString('base64') : ''
+          };
+        }
 
         // Multi-step ATS wizard loop (handles single-page forms AND multi-step wizards like Varbi, ReachMee, Workday, Jobylon)
         let totalFilled = 0;
