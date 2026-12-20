@@ -1128,3 +1128,183 @@ test('AutoApplyEngine expands SAP SuccessFactors "+ Utöka alla avsnitt", skips 
     server.close();
   }
 });
+
+test('AutoApplyEngine solves full SAP SuccessFactors Frågeformulär (94-country picklist, cascading type, custNatlID, span radios, topBar trap & span Ansök)', async (t) => {
+  if (!detectBrowserEngine().available) {
+    t.skip('No local Chromium/Edge/Chrome available in this environment');
+    return;
+  }
+
+  // Build 80+ countries with Sverige at index 79 (past the old 35-item cutoff!)
+  const countries = Array.from({ length: 79 }, (_, i) => `Land_${String(i + 1).padStart(2, '0')}`);
+  countries.push('Sverige', 'Tyskland', 'USA');
+  const countryLis = ['Ingen markering', ...countries]
+    .map((c) => `<li role="option">${c}</li>`)
+    .join('');
+
+  const fullSfHtml = `<!DOCTYPE html>
+  <html lang="sv"><head><style>.dd { display:none; max-height:120px; overflow:auto; } .dd.open { display:block; }</style></head><body>
+    <button type="submit" id="226:topBar" class="topBar rcmFormSectionTopBar">Frågeformulär</button>
+    <form id="sf-full">
+      <div class="RCMFormField">
+        <label for="193:_input">* Har du tidigare arbetat i Axfoodkoncernen?</label>
+        <div class="sfCascadingPicklist"><div class="paginatedPicklistContainer">
+          <input type="text" id="193:_input" role="combobox" class="rcmpaginatedselectinput" aria-label="Har du tidigare arbetat i Axfoodkoncernen?" aria-controls="194:_listSelect" placeholder="Ingen markering" />
+          <button type="button" id="193:_selectButton" class="rcmpaginatedselectbutton">v</button>
+          <ul id="194:_listSelect" role="listbox" class="dd"><li role="option">Ingen markering</li><li role="option">Ja</li><li role="option">Nej</li></ul>
+        </div></div>
+      </div>
+
+      <div class="RCMFormField">
+        <label for="201:_input">* Arbetar du inom Axfoodkoncernen idag?</label>
+        <div class="sfCascadingPicklist"><div class="paginatedPicklistContainer">
+          <input type="text" id="201:_input" role="combobox" class="rcmpaginatedselectinput" aria-label="Arbetar du inom Axfoodkoncernen idag?" aria-controls="202:_listSelect" placeholder="Ingen markering" />
+          <button type="button" id="201:_selectButton" class="rcmpaginatedselectbutton">v</button>
+          <ul id="202:_listSelect" role="listbox" class="dd"><li role="option">Ingen markering</li><li role="option">Ja</li><li role="option">Nej</li></ul>
+        </div></div>
+      </div>
+
+      <div class="RCMFormField">
+        <label for="208:_input">* Personnummer från land</label>
+        <div class="sfCascadingPicklist"><div class="paginatedPicklistContainer">
+          <input type="text" id="208:_input" role="combobox" class="rcmpaginatedselectinput" aria-label="Personnummer från land" aria-controls="209:_listSelect" placeholder="Ingen markering" />
+          <button type="button" id="208:_selectButton" class="rcmpaginatedselectbutton">v</button>
+          <ul id="209:_listSelect" role="listbox" class="dd">${countryLis}</ul>
+        </div></div>
+      </div>
+
+      <div class="RCMFormField">
+        <label for="215:_input">* Typ av personnummer</label>
+        <div class="sfCascadingPicklist"><div class="paginatedPicklistContainer">
+          <input type="text" id="215:_input" role="combobox" class="rcmpaginatedselectinput" aria-label="Typ av personnummer" aria-controls="216:_listSelect" placeholder="Ingen markering" />
+          <button type="button" id="215:_selectButton" class="rcmpaginatedselectbutton">v</button>
+          <ul id="216:_listSelect" role="listbox" class="dd"><li role="option">Ingen markering</li><li role="option">Personnummer</li><li role="option">Samordningsnummer</li></ul>
+        </div></div>
+      </div>
+
+      <div class="RCMFormField">
+        <label for="221:_txtFld">* Ange personnummer (YYYYMMDD-NNNN)</label>
+        <div><input type="text" id="221:_txtFld" name="custNatlID" /></div>
+      </div>
+
+      <div class="RCMFormField rcmFormQuestionElement">
+        <label>* Fyller du minst 16 år i år, och har du gått ur nian?</label>
+        <div class="fieldComponentInput"><div class="radioGroup" role="radiogroup">
+          <div class="globalRadio"><span class="radioCheck radioOff">Ja<span role="radio" id="r1_ja" aria-checked="false"></span></span></div>
+          <div class="globalRadio"><span class="radioCheck radioOff">Nej<span role="radio" id="r1_nej" aria-checked="false"></span></span></div>
+        </div></div>
+      </div>
+
+      <div class="RCMFormField rcmFormQuestionElement">
+        <label>* Har du möjlighet att arbeta dagtid?</label>
+        <div class="fieldComponentInput"><div class="radioGroup" role="radiogroup">
+          <div class="globalRadio"><span class="radioCheck radioOff">Ja<span role="radio" id="r2_ja" aria-checked="false"></span></span></div>
+          <div class="globalRadio"><span class="radioCheck radioOff">Nej<span role="radio" id="r2_nej" aria-checked="false"></span></span></div>
+        </div></div>
+      </div>
+
+      <span role="button" id="227:_saveBtn" class="rcmSaveButton">Spara</span>
+      <span role="button" id="227:_submitBtn" class="rcmSaveButton">Ansök</span>
+    </form>
+    <div id="sf-out"></div>
+    <script>
+      const wirePicklist = (inpId, btnId, ulId) => {
+        const inp = document.getElementById(inpId);
+        const btn = document.getElementById(btnId);
+        const ul = document.getElementById(ulId);
+        const toggle = () => {
+          document.querySelectorAll('.dd').forEach((x) => { if (x !== ul) x.classList.remove('open'); });
+          ul.classList.toggle('open');
+        };
+        btn.addEventListener('click', toggle);
+        inp.addEventListener('click', toggle);
+        ul.querySelectorAll('[role="option"]').forEach((li) => {
+          li.addEventListener('click', () => {
+            inp.value = li.textContent.trim();
+            ul.classList.remove('open');
+          });
+        });
+      };
+      wirePicklist('193:_input', '193:_selectButton', '194:_listSelect');
+      wirePicklist('201:_input', '201:_selectButton', '202:_listSelect');
+      wirePicklist('208:_input', '208:_selectButton', '209:_listSelect');
+      wirePicklist('215:_input', '215:_selectButton', '216:_listSelect');
+
+      document.querySelectorAll('.globalRadio').forEach((wrap) => {
+        wrap.addEventListener('click', () => {
+          const grp = wrap.closest('[role="radiogroup"]');
+          grp.querySelectorAll('[role="radio"]').forEach((r) => {
+            r.setAttribute('aria-checked', 'false');
+            r.parentElement.classList.remove('radioOn');
+          });
+          const radio = wrap.querySelector('[role="radio"]');
+          radio.setAttribute('aria-checked', 'true');
+          radio.parentElement.classList.add('radioOn');
+        });
+      });
+
+      document.getElementById('226:topBar').addEventListener('click', (e) => {
+        e.preventDefault();
+        document.getElementById('sf-out').innerText = 'WRONG: clicked topBar accordion!';
+      });
+      document.getElementById('227:_submitBtn').addEventListener('click', () => {
+        const ok = document.getElementById('193:_input').value === 'Nej'
+          && document.getElementById('201:_input').value === 'Nej'
+          && document.getElementById('208:_input').value === 'Sverige'
+          && document.getElementById('215:_input').value === 'Personnummer'
+          && document.getElementById('221:_txtFld').value === '19990101-1234'
+          && document.getElementById('r1_ja').getAttribute('aria-checked') === 'true'
+          && document.getElementById('r2_ja').getAttribute('aria-checked') === 'true';
+        if (!ok) {
+          document.getElementById('sf-out').innerText = 'Saknar obligatoriska fält';
+          return;
+        }
+        // Simulate SAP SuccessFactors async "Läser in..." loading alert before confirmation screen loads
+        const loader = document.createElement('div');
+        loader.setAttribute('role', 'alert');
+        loader.id = 'sf-loading-alert';
+        loader.innerText = 'Läser in...';
+        document.body.appendChild(loader);
+        setTimeout(() => {
+          loader.remove();
+          document.getElementById('sf-out').innerText = 'Din ansökan har skickats!';
+        }, 3200);
+      });
+    </script>
+  </body></html>`;
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(fullSfHtml);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const engine = new AutoApplyEngine(null);
+
+  try {
+    const res = await engine.run({
+      url: `http://127.0.0.1:${port}/`,
+      firstName: 'Anna',
+      lastName: 'Lindqvist',
+      fullName: 'Anna Lindqvist',
+      applicantEmail: 'anna@example.com',
+      coverLetter: 'Hej!',
+      autoSubmit: true,
+      headless: true,
+      facts: {},
+      axfoodQuestionnaire: {
+        workedInAxfoodBefore: 'Nej',
+        workingInAxfoodNow: 'Nej',
+        personalIdCountry: 'Sverige',
+        personalIdType: 'Personnummer',
+        personalNumber: '19990101-1234',
+        daytime: 'Ja'
+      },
+      customQA: []
+    });
+    assert.equal(res.confirmed, true, `Expected full SuccessFactors submit confirmation, got: ${res.error} | steps: ${(res.steps || []).join(' -> ')}`);
+    assert.equal(res.submitted, true);
+  } finally {
+    server.close();
+  }
+});

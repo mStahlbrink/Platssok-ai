@@ -20,7 +20,7 @@ import { execFile } from 'node:child_process';
 import { chromium } from 'playwright';
 import { createFormattedPdfBuffer } from './pdf-generator.js';
 
-export const ENGINE_VERSION = '4.8';
+export const ENGINE_VERSION = '4.9';
 const JOB_TIMEOUT_MS = 60000;
 const MAX_WIZARD_STEPS = 5;
 const CONFIRM_RX =
@@ -103,7 +103,7 @@ export function matchSelectAnswer(labelText, payload) {
     return ax.salesAndServiceExperience || '3-Längre än 1 år';
   }
   if (l.includes('dagligvaruhandel')) return ax.groceryExperience || '1-Ingen erfarenhet';
-  if (l.includes('fyllt 16') || l.includes('årskurs 9') || l.includes('över 18') || l.includes('fyllt 18')) {
+  if (l.includes('fyllt 16') || l.includes('minst 16') || l.includes('gått ur nian') || l.includes('årskurs 9') || l.includes('över 18') || l.includes('fyllt 18')) {
     return 'Ja';
   }
   if (l.includes('06:00') || l.includes('kl 06') || l.includes('tidig morgon')) {
@@ -167,6 +167,20 @@ export function decideBooleanAnswer(questionText, payload) {
     return { answer: 'nej', matched: true };
   }
 
+  // 3b. Axfood / retail shift preferences from profile
+  if (q.includes('tidig morgon') || q.includes('06:00') || q.includes('kl 06')) {
+    return { answer: String(ax.earlyMorningFrom06 || 'Ja').toLowerCase().startsWith('nej') ? 'nej' : 'ja', matched: true };
+  }
+  if (q.includes('dagtid')) {
+    return { answer: String(ax.daytime || 'Ja').toLowerCase().startsWith('nej') ? 'nej' : 'ja', matched: true };
+  }
+  if (q.includes('kväll')) {
+    return { answer: String(ax.evenings || 'Ja').toLowerCase().startsWith('nej') ? 'nej' : 'ja', matched: true };
+  }
+  if (q.includes('helg')) {
+    return { answer: String(ax.weekends || 'Ja').toLowerCase().startsWith('nej') ? 'nej' : 'ja', matched: true };
+  }
+
   // 4. Positive profile-backed checks
   if (
     q.includes('svenska') ||
@@ -179,9 +193,10 @@ export function decideBooleanAnswer(questionText, payload) {
     q.includes('fyllt 18') ||
     q.includes('över 18') ||
     q.includes('fyllt 16') ||
+    q.includes('minst 16') ||
+    q.includes('gått ur nian') ||
+    q.includes('årskurs 9') ||
     q.includes('minst 18') ||
-    q.includes('kväll') ||
-    q.includes('helg') ||
     q.includes('skift') ||
     q.includes('oregelbundna tider') ||
     q.includes('flexibel') ||
@@ -292,8 +307,12 @@ export function installPlaywrightChromium() {
 function writeTempFiles(payload) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'platssok-'));
   const base = makeShortName(payload.fullName);
-  const cvPath = path.join(dir, `${base}_CV.pdf`);
-  const letterPath = path.join(dir, `${base}_Brev.pdf`);
+  const safeCvBase = payload.cvFileName
+    ? String(payload.cvFileName).replace(/[<>:"/\\|?*\x00-\x1F]/g, '').trim()
+    : '';
+  const cvFileName = safeCvBase && /\.pdf$/i.test(safeCvBase) ? safeCvBase : `${base}_CV.pdf`;
+  const cvPath = path.join(dir, cvFileName);
+  const letterPath = path.join(dir, `${base}_Personligt_Brev.pdf`);
 
   if (payload.cvPdfPath && fs.existsSync(payload.cvPdfPath)) {
     fs.copyFileSync(payload.cvPdfPath, cvPath);
@@ -643,7 +662,7 @@ async function extractUnansweredQuestionsInFrame(frame, frameIdx, passIdx = 0) {
         });
       }
 
-      // 2. Custom button radiogroups (Teamtailor/React toggle pills without native <input type="radio">)
+      // 2. Custom button / ARIA radiogroups (Teamtailor/React toggle pills & SAP SuccessFactors <span role="radio">)
       for (const grp of document.querySelectorAll('[role="radiogroup"], [data-question-type="boolean"], [data-question-type="alternatives"]')) {
         if (!isVisible(grp) || isPointerLocked(grp) || grp.querySelector('input[type="radio"]') || grp.querySelector('input[type="checkbox"]')) continue;
         const btns = Array.from(grp.querySelectorAll('button, [role="radio"]')).filter((b) => isVisible(b));
@@ -653,23 +672,38 @@ async function extractUnansweredQuestionsInFrame(frame, frameIdx, passIdx = 0) {
             b.getAttribute('aria-checked') === 'true' ||
             b.getAttribute('aria-pressed') === 'true' ||
             b.classList.contains('selected') ||
-            b.classList.contains('active')
+            b.classList.contains('active') ||
+            b.parentElement?.classList.contains('radioOn')
         );
         if (alreadySelected) continue;
 
+        const container =
+          grp.closest('.RCMFormField, .rcmFormQuestionElement, fieldset, .question, .form-group') || grp;
         const qid = `p${pIdx}_f${fIdx}_q${qCounter++}`;
-        grp.setAttribute('data-platssok-qbox', qid);
+        container.setAttribute('data-platssok-qbox', qid);
         const options = [];
         btns.forEach((b, idx) => {
           b.setAttribute('data-platssok-qid', qid);
           b.setAttribute('data-platssok-opt', String(idx));
-          options.push(cleanText(b.innerText || b.getAttribute('aria-label') || ''));
+          const lblEl = b.closest('.globalRadio, label') || b.parentElement;
+          if (lblEl && lblEl !== b) {
+            lblEl.setAttribute('data-platssok-lbl-qid', qid);
+            lblEl.setAttribute('data-platssok-lbl-opt', String(idx));
+          }
+          const optTxt = cleanText(
+            b.innerText ||
+              b.getAttribute('aria-label') ||
+              b.parentElement?.innerText ||
+              lblEl?.innerText ||
+              ''
+          );
+          options.push(optTxt);
         });
         questions.push({
           id: qid,
           type: 'radio',
-          required: looksRequired(grp, btns),
-          question: extractHeading(grp, options),
+          required: looksRequired(container, btns),
+          question: extractHeading(container, options),
           options
         });
       }
@@ -770,6 +804,8 @@ async function extractUnansweredQuestionsInFrame(frame, frameIdx, passIdx = 0) {
       const standardFieldRx = /first|last|förnamn|efternamn|email|e-post|mail|phone|telefon|city|ort|zip|postnummer|address|adress|linkedin|website|url|password|lösenord|personnummer|cover_letter|cover-letter|personligt brev/i;
       for (const inp of document.querySelectorAll('input[type="text"], input[type="number"], input:not([type]), textarea')) {
         if (!isVisible(inp) || isPointerLocked(inp) || (inp.value || '').trim()) continue;
+        // Skip ARIA/SAP UI5 custom combobox inputs — those are handled by solveCustomComboboxesOnPage()
+        if (inp.getAttribute('role') === 'combobox' || inp.classList.contains('rcmpaginatedselectinput')) continue;
         const meta = `${inp.name || ''} ${inp.id || ''} ${inp.placeholder || ''} ${inp.getAttribute('aria-label') || ''}`;
         if (standardFieldRx.test(meta)) continue;
         const container = findQuestionContainer(inp);
@@ -814,6 +850,12 @@ async function applyOptionAnswersInFrame(frame, actions) {
 
             if (input && (input.tagName === 'BUTTON' || input.getAttribute('role') === 'radio')) {
               input.click();
+              const isChecked =
+                input.getAttribute('aria-checked') === 'true' ||
+                input.parentElement?.classList.contains('radioOn');
+              if (!isChecked && lbl && typeof lbl.click === 'function') {
+                lbl.click();
+              }
               touchedThisQuestion = true;
             } else if (input) {
               if (lbl && typeof lbl.click === 'function') {
@@ -871,22 +913,35 @@ async function applyOptionAnswersInFrame(frame, actions) {
 async function extractValidationErrorsAndSnapshot(page) {
   const combinedErrors = [];
   const snapshot = [];
+  let hasLoadingAlert = false;
 
   for (const frame of page.frames()) {
     if (isTrackerFrameUrl(frame.url())) continue;
     const data = await frame
       .evaluate(() => {
         const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+        const loadingStatusRx =
+          /^(läser in|laddar(\s+upp)?|loading|skickar(\s+ansökan)?|sparar|bearbetar|processing|submitting|saving|please wait|vänta|filen har laddats upp|file uploaded)[\s.…!]*$/i;
+        const isVisibleEl = (el) => {
+          const rect = el.getBoundingClientRect();
+          if (rect.width === 0 && rect.height === 0) return false;
+          const cs = window.getComputedStyle(el);
+          return cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0';
+        };
         const errDetails = [];
+        let frameLoading = false;
         const errEls = document.querySelectorAll(
           '[role="alert"], .error, .field-error, .invalid-feedback, [aria-invalid="true"], [class*="error-message" i]'
         );
         const seenErr = new Set();
         for (const el of errEls) {
-          const rect = el.getBoundingClientRect();
-          if (rect.width === 0 && rect.height === 0) continue;
+          if (!isVisibleEl(el)) continue;
           const msg = clean(el.innerText || el.getAttribute('aria-errormessage') || '');
           if (!msg || msg.length < 2 || msg.length > 180) continue;
+          if (loadingStatusRx.test(msg)) {
+            frameLoading = true;
+            continue;
+          }
 
           const container = el.closest(
             '[data-platssok-qbox], fieldset, .question, .form-group, div[class*="question" i], div[class*="field" i]'
@@ -902,6 +957,12 @@ async function extractValidationErrorsAndSnapshot(page) {
             seenErr.add(formatted);
             errDetails.push(formatted);
           }
+        }
+        if (!frameLoading) {
+          const busyEl = document.querySelector(
+            '[aria-busy="true"], .sapUiLocalBusyIndicator, .busyIndicator, [class*="loading-spinner" i]'
+          );
+          if (busyEl && isVisibleEl(busyEl)) frameLoading = true;
         }
 
         const boxes = [];
@@ -939,7 +1000,7 @@ async function extractValidationErrorsAndSnapshot(page) {
         }
 
         const visibleButtons = Array.from(
-          document.querySelectorAll('button, input[type="submit"], input[type="button"], a[role="button"]')
+          document.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]')
         )
           .filter((el) => {
             const r = el.getBoundingClientRect();
@@ -952,10 +1013,11 @@ async function extractValidationErrorsAndSnapshot(page) {
           .filter(Boolean)
           .slice(0, 20);
 
-        return { errDetails: errDetails.slice(0, 8), boxes: boxes.slice(0, 25), visibleButtons };
+        return { errDetails: errDetails.slice(0, 8), boxes: boxes.slice(0, 25), visibleButtons, frameLoading };
       })
-      .catch(() => ({ errDetails: [], boxes: [], visibleButtons: [] }));
+      .catch(() => ({ errDetails: [], boxes: [], visibleButtons: [], frameLoading: false }));
 
+    if (data.frameLoading) hasLoadingAlert = true;
     for (const e of data.errDetails) {
       if (!combinedErrors.includes(e)) combinedErrors.push(e);
     }
@@ -972,7 +1034,60 @@ async function extractValidationErrorsAndSnapshot(page) {
     }
   }
 
-  return { errors: combinedErrors, formSnapshot: snapshot };
+  return { errors: combinedErrors, formSnapshot: snapshot, hasLoadingAlert };
+}
+
+async function waitForPostSubmitOutcome(page, maxWaitMs = 9500) {
+  const deadline = Date.now() + maxWaitMs;
+  let quietChecks = 0;
+  let lastDiag = { errors: [], formSnapshot: [], hasLoadingAlert: false };
+
+  while (Date.now() < deadline) {
+    const pageText = await page
+      .evaluate(() => document.body?.innerText || '')
+      .catch(() => null); // null indicates mid-navigation context reset
+
+    if (pageText === null) {
+      await page.waitForLoadState('domcontentloaded', { timeout: 3000 }).catch(() => {});
+      await page.waitForTimeout(500);
+      continue;
+    }
+
+    if (CONFIRM_RX.test(pageText)) {
+      return { confirmed: true, pageText, diag: { errors: [], formSnapshot: [], hasLoadingAlert: false } };
+    }
+
+    const diag = await extractValidationErrorsAndSnapshot(page);
+    lastDiag = diag;
+
+    const trimmed = pageText.trim();
+    const isStillBusy =
+      !trimmed ||
+      diag.hasLoadingAlert ||
+      /\b(läser in|skickar ansökan|laddar\.{2,3}|please wait|submitting)\b/i.test(trimmed.slice(0, 400));
+
+    if (diag.errors.length > 0 && !isStillBusy) {
+      return { confirmed: false, pageText, diag };
+    }
+
+    if (!isStillBusy) {
+      quietChecks++;
+      if (quietChecks >= 2) {
+        return { confirmed: false, pageText, diag };
+      }
+    } else {
+      quietChecks = 0;
+    }
+
+    await page.waitForTimeout(750);
+  }
+
+  const finalText = await page.evaluate(() => document.body?.innerText || '').catch(() => '');
+  if (CONFIRM_RX.test(finalText)) {
+    return { confirmed: true, pageText: finalText, diag: { errors: [], formSnapshot: [], hasLoadingAlert: false } };
+  }
+  const finalDiag = await extractValidationErrorsAndSnapshot(page);
+  return { confirmed: false, pageText: finalText, diag: finalDiag || lastDiag };
 }
 
 async function fillContactInputsInFrame(frame, payload) {
@@ -989,7 +1104,16 @@ async function fillContactInputsInFrame(frame, payload) {
       if (!(await el.isVisible().catch(() => false))) continue;
       const unavailable = await el
         .evaluate((node) => {
-          if (node.disabled || node.readOnly || node.type === 'search' || node.type === 'hidden') return true;
+          if (
+            node.disabled ||
+            node.readOnly ||
+            node.type === 'search' ||
+            node.type === 'hidden' ||
+            node.getAttribute('role') === 'combobox' ||
+            node.classList.contains('rcmpaginatedselectinput')
+          ) {
+            return true;
+          }
           let cur = node;
           while (cur && cur !== document.body) {
             if (window.getComputedStyle(cur).pointerEvents === 'none') return true;
@@ -1045,20 +1169,40 @@ async function fillContactInputsInFrame(frame, payload) {
   await fillIf('input[name*="linkedin" i], input[name*="website" i], input[name*="url" i]', payload.profileLink);
 
   if (payload.axfoodQuestionnaire?.personalNumber) {
-    await frame
+    const pnrFilled = await frame
       .evaluate((pnr) => {
+        let count = 0;
         for (const inp of document.querySelectorAll('input[type="text"], input:not([type])')) {
-          if (inp.value) continue;
-          const ctx = (inp.closest('div, tr, fieldset, section')?.innerText || '').toLowerCase();
-          if (ctx.includes('personnummer') || ctx.includes('yyyymmdd')) {
-            inp.value = pnr;
+          if (
+            inp.disabled ||
+            inp.readOnly ||
+            (inp.value || '').trim() ||
+            inp.getAttribute('role') === 'combobox' ||
+            inp.classList.contains('rcmpaginatedselectinput')
+          ) {
+            continue;
+          }
+          const r = inp.getBoundingClientRect();
+          if (r.width === 0 && r.height === 0) continue;
+          const lbl = inp.id ? document.querySelector(`label[for="${CSS.escape(inp.id)}"]`)?.innerText || '' : '';
+          const box = inp.closest('.RCMFormField, .rcmFormElement, div, tr, fieldset, section')?.innerText || '';
+          const ctx = `${inp.name || ''} ${inp.id || ''} ${inp.placeholder || ''} ${inp.getAttribute('aria-label') || ''} ${lbl} ${box}`.toLowerCase();
+          // Exclude country/type picklist labels — only fill the actual personal ID number text box
+          if (/typ av personnummer|personnummer från land/.test(ctx) && !/custnatlid|yyyymmdd/.test(ctx)) continue;
+          if (/custnatlid|personnummer|yyyymmdd|natlid/.test(ctx)) {
+            const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+            if (proto?.set) proto.set.call(inp, pnr);
+            else inp.value = pnr;
             inp.dispatchEvent(new Event('input', { bubbles: true }));
             inp.dispatchEvent(new Event('change', { bubbles: true }));
             inp.dispatchEvent(new Event('blur', { bubbles: true }));
+            count++;
           }
         }
+        return count;
       }, payload.axfoodQuestionnaire.personalNumber)
-      .catch(() => {});
+      .catch(() => 0);
+    filledFields += pnrFilled;
   }
 
   return filledFields;
@@ -1386,6 +1530,80 @@ async function expandCollapsedSectionsOnPage(page, pushStep) {
   return expanded;
 }
 
+async function uploadSuccessFactorsDocuments(page, files, pushStep) {
+  let uploadedCount = 0;
+  for (const frame of page.frames()) {
+    if (isTrackerFrameUrl(frame.url())) continue;
+    const fields = frame.locator('.attachmentField');
+    const count = Math.min(6, await fields.count().catch(() => 0));
+    if (!count) continue;
+
+    for (let i = 0; i < count; i++) {
+      const field = fields.nth(i);
+      if (!(await field.isVisible().catch(() => false))) continue;
+      const meta = await field
+        .evaluate((el) => {
+          const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+          const lbl = clean(el.querySelector('label, .rcmFormFieldLabel')?.innerText || '');
+          const dl = el.querySelector('.attachmentLabel:not(.displayNone)');
+          const curName = clean(dl?.innerText || '');
+          return { lbl, curName };
+        })
+        .catch(() => ({ lbl: '', curName: '' }));
+
+      const isCv = /^\s*cv\b|resume|merit/i.test(meta.lbl);
+      const isLetter = /personligt brev|följebrev|cover letter/i.test(meta.lbl);
+      const targetFile = isCv ? files.cvPath : isLetter ? files.letterPath : '';
+      if (!targetFile || !fs.existsSync(targetFile)) continue;
+
+      const targetBase = path.basename(targetFile);
+      // Keep CV if the exact same CV filename is already uploaded; always refresh Personligt brev with tailored letter
+      if (isCv && meta.curName && meta.curName.toLowerCase().includes(targetBase.toLowerCase())) {
+        continue;
+      }
+
+      // If an older document is attached, remove it cleanly via SuccessFactors confirmation dialog
+      const removeBtn = field.locator('.removeAttachments:visible').first();
+      if (await removeBtn.isVisible().catch(() => false)) {
+        await removeBtn.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+        await removeBtn.click({ timeout: 3000 }).catch(() => {});
+        await page.waitForTimeout(450);
+        const okBtn = frame
+          .locator('.fd-dialog button:has-text("OK"):visible, [role="dialog"] button:has-text("OK"):visible')
+          .first();
+        if (await okBtn.isVisible().catch(() => false)) {
+          await okBtn.click({ timeout: 3000 }).catch(() => {});
+          await page.waitForTimeout(1200);
+        }
+      }
+
+      const addBtn = field.locator('.addAttachments:visible').first();
+      if (!(await addBtn.isVisible().catch(() => false))) continue;
+      await addBtn.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+      await addBtn.click({ timeout: 3000 }).catch(() => {});
+      await page.waitForTimeout(550);
+
+      const fileInput = frame
+        .locator('.calloutPopupWrapper input[type="file"], input[type="file"][name^="fileData"]')
+        .last();
+      if ((await fileInput.count().catch(() => 0)) > 0) {
+        await fileInput.setInputFiles(targetFile, { timeout: 5000 }).catch(() => {});
+        // Wait for SAP SuccessFactors AJAX upload to finish (up to 6s)
+        for (let wait = 0; wait < 15; wait++) {
+          await page.waitForTimeout(400);
+          const done = await field.locator('.removeAttachments:visible').first().isVisible().catch(() => false);
+          if (done) break;
+        }
+        uploadedCount++;
+        pushStep(`Laddade upp ${targetBase} i Mina dokument`);
+      } else {
+        await page.keyboard.press('Escape').catch(() => {});
+      }
+    }
+  }
+  return uploadedCount;
+}
+
 async function findActiveSubmitButton(page) {
   const excludeRx =
     /logga in|sign in|logga ut|sign out|sök jobb|lediga jobb|search|prenumerera|avbryt|cancel|dela|share|linkedin|spara utkast|save draft|tillbaka|back|utöka|minimera|expand|collapse|välj fil|ladda upp|upload|ta bort|delete|remove|alternativ|visa|dölj/i;
@@ -1397,7 +1615,7 @@ async function findActiveSubmitButton(page) {
   for (const frame of page.frames()) {
     if (isTrackerFrameUrl(frame.url())) continue;
     const candidates = frame.locator(
-      'button[type="submit"], input[type="submit"], button:has-text("Skicka ansökan"), button:has-text("Skicka in"), button:has-text("Spara och ansök"), button:has-text("Sök tjänsten"), button:has-text("Slutför"), button:has-text("Submit application"), button:has-text("Submit"), button:has-text("Skicka"), button:has-text("Ansök"), button:has-text("Apply"), input[type="button"][value*="Ansök" i], input[type="button"][value*="Skicka" i], input[type="button"][value*="Apply" i], input[type="button"][value*="Submit" i], a[role="button"]:has-text("Ansök"), a[role="button"]:has-text("Skicka"), a[role="button"]:has-text("Apply"), a[role="button"]:has-text("Submit")'
+      '[id$="_submitBtn"], button[type="submit"], input[type="submit"], button:has-text("Skicka ansökan"), button:has-text("Skicka in"), button:has-text("Spara och ansök"), button:has-text("Sök tjänsten"), button:has-text("Slutför"), button:has-text("Submit application"), button:has-text("Submit"), button:has-text("Skicka"), button:has-text("Ansök"), button:has-text("Apply"), input[type="button"][value*="Ansök" i], input[type="button"][value*="Skicka" i], input[type="button"][value*="Apply" i], input[type="button"][value*="Submit" i], [role="button"]:has-text("Ansök"), [role="button"]:has-text("Skicka"), [role="button"]:has-text("Apply"), [role="button"]:has-text("Submit")'
     );
     const count = await candidates.count().catch(() => 0);
     for (let i = count - 1; i >= 0; i--) {
@@ -1411,12 +1629,18 @@ async function findActiveSubmitButton(page) {
             if (window.getComputedStyle(cur).pointerEvents === 'none') return { blocked: true };
             cur = cur.parentElement;
           }
+          // Skip SAP SuccessFactors accordion topBar buttons (which misuse type="submit") and nav/header links
+          const isAccordionBar =
+            el.classList.contains('rcmFormSectionTopBar') ||
+            el.classList.contains('topBar') ||
+            /:topBar$/i.test(el.id || '');
           const inHeaderOrNav = Boolean(el.closest('nav, header, [id*="cookie" i], [class*="cookie" i]'));
           const isSubmitAttr = (el.getAttribute('type') || '').toLowerCase() === 'submit';
+          const isExplicitSubmitId = /_submitBtn$/i.test(el.id || '');
           const rawTxt = (el.innerText || el.value || el.getAttribute('aria-label') || '')
             .replace(/\s+/g, ' ')
             .trim();
-          return { blocked: inHeaderOrNav, isSubmitAttr, rawTxt };
+          return { blocked: inHeaderOrNav || isAccordionBar, isSubmitAttr: isSubmitAttr || isExplicitSubmitId, rawTxt };
         })
         .catch(() => ({ blocked: true }));
       if (meta.blocked) continue;
@@ -1540,7 +1764,8 @@ async function waitForHandoverCompletion(browser, context, sessionFile, holder, 
 
 async function solveCustomComboboxesOnPage(page, payload, pushStep, unansweredOut, passIdx = 0) {
   let answeredCount = 0;
-  const placeholderRx = /^(|välj\.{0,3}|välj alternativ|select\.{0,3}|select one|choose\.{0,3}|please select|ingen vald|inget valt|-+|—+)$/i;
+  const placeholderRx =
+    /^(|välj\.{0,3}|välj alternativ|select\.{0,3}|select one|choose\.{0,3}|please select|ingen vald|inget valt|ingen markering|no selection|-+|—+)$/i;
   const skipLabelRx = /cookie|språk på sidan|site language|landskod|dial code|country code|telefonkod/i;
   const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
   const isBoolOpt = (optText, wanted) => {
@@ -1557,7 +1782,7 @@ async function solveCustomComboboxesOnPage(page, payload, pushStep, unansweredOu
     const triggers = frame.locator(
       '[role="combobox"], button[aria-haspopup="listbox"], [class*="select__control"]'
     );
-    const count = Math.min(25, await triggers.count().catch(() => 0));
+    const count = Math.min(35, await triggers.count().catch(() => 0));
 
     for (let i = 0; i < count; i++) {
       const trig = triggers.nth(i);
@@ -1566,13 +1791,14 @@ async function solveCustomComboboxesOnPage(page, payload, pushStep, unansweredOu
       const meta = await trig
         .evaluate((el) => {
           if (el.getAttribute('data-platssok-combo-done') === '1') return { skip: true };
-          if (el.closest('nav, header, footer, [id*="cookie" i], [class*="cookie" i]')) return { skip: true };
+          if (el.closest('nav, header, footer, .rcmUserLangDropDown, .userInfoMenu, [id*="cookie" i], [class*="cookie" i]')) {
+            return { skip: true };
+          }
           let cur = el;
           while (cur && cur !== document.body) {
             if (window.getComputedStyle(cur).pointerEvents === 'none') return { skip: true };
             cur = cur.parentElement;
           }
-          // Skip native <select> or nested input inside an already-matched react-select control
           if (el.tagName === 'SELECT') return { skip: true };
           if (el.tagName === 'INPUT' && el.closest('[class*="select__control"]')) return { skip: true };
 
@@ -1586,20 +1812,22 @@ async function solveCustomComboboxesOnPage(page, payload, pushStep, unansweredOu
             .trim();
 
           let label = '';
-          const labelledBy = el.getAttribute('aria-labelledby');
-          if (labelledBy) {
-            label = labelledBy
-              .split(/\s+/)
-              .map((id) => document.getElementById(id)?.innerText || '')
-              .join(' ')
-              .trim();
-          }
-          if (!label) label = el.getAttribute('aria-label') || '';
-          if (!label && el.id) {
+          if (el.id) {
             label = document.querySelector(`label[for="${CSS.escape(el.id)}"]`)?.innerText || '';
           }
           if (!label) {
-            const box = el.closest('fieldset, .form-group, .field, [class*="question" i], [class*="field" i], div');
+            const labelledBy = el.getAttribute('aria-labelledby');
+            if (labelledBy) {
+              label = labelledBy
+                .split(/\s+/)
+                .map((id) => document.getElementById(id)?.innerText || '')
+                .join(' ')
+                .trim();
+            }
+          }
+          if (!label) label = el.getAttribute('aria-label') || '';
+          if (!label) {
+            const box = el.closest('.RCMFormField, fieldset, .form-group, .field, [class*="question" i], [class*="field" i], div');
             const lblEl = box?.querySelector('legend, label, h3, h4, p');
             if (lblEl && !el.contains(lblEl)) label = lblEl.innerText || '';
           }
@@ -1610,7 +1838,14 @@ async function solveCustomComboboxesOnPage(page, payload, pushStep, unansweredOu
             Boolean(el.required) ||
             /\*|obligatorisk|required/i.test(label);
 
-          return { skip: false, currentText, label, required };
+          return {
+            skip: false,
+            currentText,
+            label,
+            required,
+            ariaControls: el.getAttribute('aria-controls') || el.getAttribute('aria-owns') || '',
+            isCascading: Boolean(el.closest('.sfCascadingPicklist'))
+          };
         })
         .catch(() => ({ skip: true }));
 
@@ -1624,23 +1859,70 @@ async function solveCustomComboboxesOnPage(page, payload, pushStep, unansweredOu
 
       const comboId = `combo_${passIdx}_${fIdx}_${i}`;
       await trig.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
-      await trig.click({ timeout: 3000 }).catch(() => {});
-      await page.waitForTimeout(240);
 
-      // Extract visible options from opened custom listbox (supports React-Select, HeadlessUI, MUI, Workday, Jobylon)
-      const optionsLoc = frame.locator('[role="listbox"] [role="option"], [role="option"], [class*="select__option"]');
-      const optCount = Math.min(35, await optionsLoc.count().catch(() => 0));
-      const visibleOptions = [];
-      for (let oi = 0; oi < optCount; oi++) {
-        const optEl = optionsLoc.nth(oi);
-        if (!(await optEl.isVisible().catch(() => false))) continue;
-        const txt = ((await optEl.innerText().catch(() => '')) || '').replace(/\s+/g, ' ').trim();
-        if (!txt || placeholderRx.test(txt)) continue;
-        visibleOptions.push({ loc: optEl, text: txt });
+      const extractListboxOptions = async () =>
+        frame
+          .evaluate(
+            ({ controlsId, placeholderPattern }) => {
+              const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+              const rx = new RegExp(placeholderPattern, 'i');
+              let root = controlsId ? document.getElementById(controlsId) : null;
+              const isRootVisible =
+                root &&
+                (root.getBoundingClientRect().width > 0 || root.getBoundingClientRect().height > 0) &&
+                window.getComputedStyle(root).display !== 'none' &&
+                window.getComputedStyle(root).visibility !== 'hidden';
+              if (!isRootVisible) root = null;
+
+              const selector = root
+                ? '[role="option"], li, [class*="select__option"]'
+                : '[role="listbox"] [role="option"], [role="option"], [class*="select__option"]';
+              const nodes = Array.from((root || document).querySelectorAll(selector));
+              const out = [];
+              for (let idx = 0; idx < nodes.length && out.length < 300; idx++) {
+                const el = nodes[idx];
+                const st = window.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden') continue;
+                const r = el.getBoundingClientRect();
+                if (!root && r.width === 0 && r.height === 0) continue;
+                const txt = clean(el.innerText || el.textContent || '');
+                if (!txt || rx.test(txt)) continue;
+                out.push({ domIdx: idx, text: txt });
+              }
+              return { scoped: Boolean(root), selector, items: out };
+            },
+            { controlsId: meta.ariaControls, placeholderPattern: placeholderRx.source }
+          )
+          .catch(() => ({ scoped: false, selector: '[role="option"]', items: [] }));
+
+      // For SAP UI5 paginated picklists, clicking the sibling chevron button reliably opens the popup listbox
+      const openedViaChevron = await trig
+        .evaluate((el) => {
+          const btn = el.parentElement?.querySelector('button[id$=":_selectButton"], button.rcmpaginatedselectbutton');
+          if (btn) {
+            btn.click();
+            return true;
+          }
+          return false;
+        })
+        .catch(() => false);
+      if (!openedViaChevron) {
+        await trig.click({ timeout: 3000 }).catch(() => {});
+      }
+      await page.waitForTimeout(380);
+
+      let extractedOpts = await extractListboxOptions();
+      if (!extractedOpts.items?.length && openedViaChevron) {
+        await trig.click({ timeout: 3000 }).catch(() => {});
+        await page.waitForTimeout(380);
+        extractedOpts = await extractListboxOptions();
       }
 
-      if (visibleOptions.length < 2) {
+      const visibleOptions = extractedOpts.items || [];
+      if (visibleOptions.length < 1) {
+        // Leave unmarked so Pass 2 can retry if a cascading parent picklist unlocks this dropdown's options!
         await page.keyboard.press('Escape').catch(() => {});
+        await page.waitForTimeout(120);
         continue;
       }
 
@@ -1648,19 +1930,21 @@ async function solveCustomComboboxesOnPage(page, payload, pushStep, unansweredOu
       let chosenIdx = -1;
       let aiReason = '';
 
-      // Priority A: customQA
+      // Priority A: customQA (searches ALL options including 100+ country lists)
       const qaHit = matchCustomQAForOptions(meta.label, optionTexts, payload.customQA || []);
       if (qaHit?.matched && qaHit.indices.length) {
         chosenIdx = qaHit.indices[0];
       }
 
-      // Priority B: deterministic select rules
+      // Priority B: deterministic select rules (e.g. "Sverige" at idx 79, "Personnummer", "Nej")
       if (chosenIdx < 0) {
         const ruleAns = matchSelectAnswer(meta.label, payload);
         if (ruleAns) {
           const want = norm(ruleAns);
           chosenIdx = optionTexts.findIndex((o) => norm(o) === want);
-          if (chosenIdx < 0) chosenIdx = optionTexts.findIndex((o) => norm(o).includes(want) || want.includes(norm(o)));
+          if (chosenIdx < 0) {
+            chosenIdx = optionTexts.findIndex((o) => norm(o).includes(want) || want.includes(norm(o)));
+          }
         }
       }
 
@@ -1675,11 +1959,12 @@ async function solveCustomComboboxesOnPage(page, payload, pushStep, unansweredOu
         }
       }
 
-      // Priority D: Gemini AI form solver
+      // Priority D: Gemini AI form solver (cap options sent to AI at 35)
       if (chosenIdx < 0 && typeof payload.solveQuestionsWithAI === 'function') {
+        const aiOptions = optionTexts.slice(0, 35);
         const aiRes = await payload
           .solveQuestionsWithAI([
-            { id: comboId, type: 'select', question: meta.label, required: meta.required, options: optionTexts }
+            { id: comboId, type: 'select', question: meta.label, required: meta.required, options: aiOptions }
           ])
           .catch(() => ({ answers: new Map() }));
         const ans = aiRes?.answers?.get(comboId);
@@ -1690,14 +1975,26 @@ async function solveCustomComboboxesOnPage(page, payload, pushStep, unansweredOu
         }
       }
 
-      await trig.evaluate((el, qid) => {
-        el.setAttribute('data-platssok-combo-done', '1');
-        el.setAttribute('data-platssok-qbox', qid);
-      }, comboId).catch(() => {});
+      await trig
+        .evaluate((el, qid) => {
+          el.setAttribute('data-platssok-combo-done', '1');
+          el.setAttribute('data-platssok-qbox', qid);
+        }, comboId)
+        .catch(() => {});
 
       if (chosenIdx >= 0 && chosenIdx < visibleOptions.length) {
-        await visibleOptions[chosenIdx].loc.click({ timeout: 3000 }).catch(() => {});
-        await page.waitForTimeout(180);
+        const targetDomIdx = visibleOptions[chosenIdx].domIdx;
+        const safeId = String(meta.ariaControls || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+        const optLocator = extractedOpts.scoped
+          ? frame.locator(`[id="${safeId}"]`).locator(extractedOpts.selector).nth(targetDomIdx)
+          : frame.locator(extractedOpts.selector).nth(targetDomIdx);
+        await optLocator.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+        const clicked = await optLocator.click({ timeout: 3000 }).then(() => true).catch(() => false);
+        if (!clicked) {
+          // Fallback click via DOM if scroll container clipped hit-test
+          await optLocator.evaluate((el) => el.click()).catch(() => {});
+        }
+        await page.waitForTimeout(meta.isCascading ? 650 : 220);
         answeredCount++;
       } else {
         await page.keyboard.press('Escape').catch(() => {});
@@ -1708,7 +2005,7 @@ async function solveCustomComboboxesOnPage(page, payload, pushStep, unansweredOu
             question: meta.label,
             type: 'select',
             required: true,
-            options: optionTexts,
+            options: optionTexts.slice(0, 20),
             reason: aiReason || 'Kunde inte besvara rullgardinsmeny säkert från din profil.'
           });
         }
@@ -2067,6 +2364,8 @@ export class AutoApplyEngine {
 
         // Expand any collapsed ATS accordion sections (e.g. SAP SuccessFactors "+ Utöka alla avsnitt") before filling
         await expandCollapsedSectionsOnPage(page, pushStep);
+        // Upload fresh CV & tailored cover letter into SAP SuccessFactors "Mina dokument" if present
+        await uploadSuccessFactorsDocuments(page, files, pushStep);
 
         // Multi-step ATS wizard loop (handles single-page forms AND multi-step wizards like Varbi, ReachMee, Workday, Jobylon)
         let totalFilled = 0;
@@ -2225,42 +2524,56 @@ export class AutoApplyEngine {
           }
         }
 
-        let pageText = confirmed ? '' : await page.evaluate(() => document.body?.innerText || '').catch(() => '');
         let formSnapshot = [];
-        if (confirmed || CONFIRM_RX.test(pageText)) {
-          confirmed = true;
+        if (confirmed) {
           submitted = true;
-          if (!confirmedDuringWizard) pushStep('Kvittens bekräftad på sidan');
-        } else {
-          let diag = await extractValidationErrorsAndSnapshot(page);
-          if (submitted && diag.errors.length && payload.autoSubmit && !unansweredQuestions.some((q) => q.required)) {
-            // If validation failed because async JS/Turbo reset contact/consent fields, refill once and retry Submit
-            const refilled = await ensureUnlockedStandardFields(
-              page,
-              payload,
-              pushStep,
-              'Återställde %d saknade kontaktuppgifter efter valideringsfel'
-            );
-            if (refilled > 0) {
-              const retried = await clickSubmitButtonOnPage(page, pushStep);
-              if (retried) {
-                pageText = await page.evaluate(() => document.body?.innerText || '').catch(() => '');
-                if (CONFIRM_RX.test(pageText)) {
-                  confirmed = true;
-                  submitted = true;
-                  pushStep('Kvittens bekräftad på sidan');
-                } else {
-                  diag = await extractValidationErrorsAndSnapshot(page);
+        } else if (submitted) {
+          let outcome = await waitForPostSubmitOutcome(page, 9500);
+          if (outcome.confirmed) {
+            confirmed = true;
+            submitted = true;
+            if (!confirmedDuringWizard) pushStep('Kvittens bekräftad på sidan');
+          } else {
+            let diag = outcome.diag;
+            if (diag.errors.length && payload.autoSubmit && !unansweredQuestions.some((q) => q.required)) {
+              // If validation failed because async JS/Turbo reset contact/consent fields, refill once and retry Submit
+              const refilled = await ensureUnlockedStandardFields(
+                page,
+                payload,
+                pushStep,
+                'Återställde %d saknade kontaktuppgifter efter valideringsfel'
+              );
+              if (refilled > 0) {
+                const retried = await clickSubmitButtonOnPage(page, pushStep);
+                if (retried) {
+                  outcome = await waitForPostSubmitOutcome(page, 9500);
+                  if (outcome.confirmed) {
+                    confirmed = true;
+                    submitted = true;
+                    pushStep('Kvittens bekräftad på sidan');
+                  } else {
+                    diag = outcome.diag;
+                  }
                 }
               }
             }
-          }
-          if (!confirmed) {
-            formSnapshot = diag.formSnapshot;
-            if (submitted && diag.errors.length) {
-              submitted = false;
-              error = 'Valideringsfel på sidan: ' + diag.errors.join(' | ');
+            if (!confirmed) {
+              formSnapshot = diag.formSnapshot;
+              if (diag.errors.length) {
+                submitted = false;
+                error = 'Valideringsfel på sidan: ' + diag.errors.join(' | ');
+              }
             }
+          }
+        } else {
+          const pageText = await page.evaluate(() => document.body?.innerText || '').catch(() => '');
+          if (CONFIRM_RX.test(pageText)) {
+            confirmed = true;
+            submitted = true;
+            if (!confirmedDuringWizard) pushStep('Kvittens bekräftad på sidan');
+          } else {
+            const diag = await extractValidationErrorsAndSnapshot(page);
+            formSnapshot = diag.formSnapshot;
           }
         }
 
