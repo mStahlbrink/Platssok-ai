@@ -1041,3 +1041,90 @@ test('AutoApplyEngine handles Axfood/SuccessFactors hidden inputs before #userna
     server.close();
   }
 });
+
+test('AutoApplyEngine expands SAP SuccessFactors "+ Utöka alla avsnitt", skips Spara, and clicks non-submit "Ansök" button', async (t) => {
+  if (!detectBrowserEngine().available) {
+    t.skip('No local Chromium/Edge/Chrome available in this environment');
+    return;
+  }
+
+  const sfAppHtml = `<!DOCTYPE html>
+  <html lang="sv"><body>
+    <header><nav><a role="button" href="#">Mina ansökningar</a><a role="button" href="#">Logga ut</a></nav></header>
+    <h1>Butikssäljare, färskvaruavdelningar, City Gross</h1>
+    <div>
+      <a href="javascript:void(0)" id="expand-all">+ Utöka alla avsnitt</a>
+      <a href="javascript:void(0)" id="collapse-all">- Minimera alla avsnitt</a>
+    </div>
+    <section id="sec-docs"><h2>Mina dokument</h2><p>CV uppladdat</p></section>
+    <section id="sec-questions" style="display:none">
+      <h2>Jobbspecifika frågor</h2>
+      <div>
+        <label for="ax-before">Har du tidigare arbetat i Axfoodkoncernen? *</label>
+        <select id="ax-before">
+          <option value="">Välj...</option>
+          <option value="Ja">Ja</option>
+          <option value="Nej">Nej</option>
+        </select>
+      </div>
+      <div>
+        <label for="ax-sales">Erfarenhet av sälj och service *</label>
+        <select id="ax-sales">
+          <option value="">Välj...</option>
+          <option value="1-Ingen erfarenhet">1-Ingen erfarenhet</option>
+          <option value="3-Längre än 1 år">3-Längre än 1 år</option>
+        </select>
+      </div>
+    </section>
+    <div class="sf-actions">
+      <button type="button" id="save-draft">Spara</button>
+      <button type="button" id="apply-final">Ansök</button>
+    </div>
+    <div id="sf-result"></div>
+    <script>
+      document.getElementById('expand-all').addEventListener('click', () => {
+        document.getElementById('sec-questions').style.display = 'block';
+      });
+      document.getElementById('save-draft').addEventListener('click', () => {
+        document.getElementById('sf-result').innerText = 'Utkast sparat (EJ skickad)';
+      });
+      document.getElementById('apply-final').addEventListener('click', () => {
+        const b = document.getElementById('ax-before').value;
+        const s = document.getElementById('ax-sales').value;
+        document.getElementById('sf-result').innerText =
+          (b === 'Nej' && s === '3-Längre än 1 år') ? 'Din ansökan har skickats!' : 'Saknar obligatoriska svar';
+      });
+    </script>
+  </body></html>`;
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(sfAppHtml);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const engine = new AutoApplyEngine(null);
+
+  try {
+    const res = await engine.run({
+      url: `http://127.0.0.1:${port}/`,
+      firstName: 'Anna',
+      lastName: 'Lindqvist',
+      fullName: 'Anna Lindqvist',
+      applicantEmail: 'anna@example.com',
+      coverLetter: 'Hej!',
+      autoSubmit: true,
+      headless: true,
+      facts: {},
+      axfoodQuestionnaire: {
+        workedInAxfoodBefore: 'Nej',
+        salesAndServiceExperience: '3-Längre än 1 år'
+      },
+      customQA: []
+    });
+    assert.equal(res.confirmed, true, `Expected SuccessFactors expand + Ansök confirmation, got: ${res.error} | steps: ${(res.steps || []).join(' -> ')}`);
+    assert.equal(res.submitted, true);
+  } finally {
+    server.close();
+  }
+});

@@ -20,12 +20,14 @@ import { execFile } from 'node:child_process';
 import { chromium } from 'playwright';
 import { createFormattedPdfBuffer } from './pdf-generator.js';
 
-export const ENGINE_VERSION = '4.7';
+export const ENGINE_VERSION = '4.8';
 const JOB_TIMEOUT_MS = 60000;
 const MAX_WIZARD_STEPS = 5;
 const CONFIRM_RX =
-  /tack för din ansökan|ansökan är skickad|ansökan har skickats|ansökan mottagen|din ansökan har registrerats|vi har tagit emot din ansökan|thank you for applying|application submitted|application received/i;
+  /tack för din ansökan|ansökan är skickad|din ansökan är inskickad|ansökan har skickats|din ansökan har skickats|ansökan har nu skickats|ansökan mottagen|din ansökan har mottagits|din ansökan har registrerats|vi har tagit emot din ansökan|du har redan sökt|thank you for applying|your application has been sent|application submitted|application received|already applied/i;
 const WIZARD_NEXT_RX = /^(nästa(\s+steg)?|fortsätt|gå\s+vidare|vidare|next(\s+step)?|continue|proceed)$/i;
+const SUBMIT_TEXT_RX =
+  /^(skicka(\s+in)?(\s+ansökan)?|sök\s+tjänsten|slutför(\s+ansökan)?|spara\s+och\s+ansök|ansök(\s+nu)?|submit(\s+application)?|apply(\s+now)?)$/i;
 
 export function makeShortName(fullName) {
   const parts = String(fullName || 'Kandidat').trim().split(/\s+/);
@@ -453,11 +455,15 @@ async function fillSelectsDeterministic(frame, payload, pushStep) {
           const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
           if (lbl) parts.push(lbl.innerText || lbl.textContent || '');
         }
-        let cur = el.parentElement;
-        for (let i = 0; i < 4 && cur; i++) {
-          const txt = (cur.innerText || '').trim();
-          if (txt && txt.length < 280) parts.push(txt);
-          cur = cur.parentElement;
+        if (!parts.length) {
+          let cur = el.parentElement;
+          for (let i = 0; i < 4 && cur; i++) {
+            // Stop walking up once an ancestor wraps multiple <select> dropdowns so sibling questions never bleed into each other
+            if (cur.querySelectorAll('select').length > 1) break;
+            const txt = (cur.innerText || '').trim();
+            if (txt && txt.length < 280) parts.push(txt);
+            cur = cur.parentElement;
+          }
         }
         return parts.join(' ');
       };
@@ -931,14 +937,39 @@ async function extractValidationErrorsAndSnapshot(page) {
             validationError: clean(errEl?.innerText || '').slice(0, 120)
           });
         }
-        return { errDetails: errDetails.slice(0, 8), boxes: boxes.slice(0, 25) };
+
+        const visibleButtons = Array.from(
+          document.querySelectorAll('button, input[type="submit"], input[type="button"], a[role="button"]')
+        )
+          .filter((el) => {
+            const r = el.getBoundingClientRect();
+            return (r.width > 0 || r.height > 0) && !el.closest('nav, header');
+          })
+          .map((el) => {
+            const txt = clean(el.innerText || el.value || el.getAttribute('aria-label') || '');
+            return txt ? `${el.tagName.toLowerCase()}[${el.type || 'btn'}]: ${txt.slice(0, 50)}` : '';
+          })
+          .filter(Boolean)
+          .slice(0, 20);
+
+        return { errDetails: errDetails.slice(0, 8), boxes: boxes.slice(0, 25), visibleButtons };
       })
-      .catch(() => ({ errDetails: [], boxes: [] }));
+      .catch(() => ({ errDetails: [], boxes: [], visibleButtons: [] }));
 
     for (const e of data.errDetails) {
       if (!combinedErrors.includes(e)) combinedErrors.push(e);
     }
     snapshot.push(...data.boxes);
+    if (data.visibleButtons?.length && snapshot.length === 0) {
+      snapshot.push({
+        question: 'Synliga knappar på sidan',
+        type: 'debug-buttons',
+        required: false,
+        options: data.visibleButtons,
+        answered: false,
+        validationError: ''
+      });
+    }
   }
 
   return { errors: combinedErrors, formSnapshot: snapshot };
@@ -1333,43 +1364,81 @@ async function ensureUnlockedStandardFields(page, payload, pushStep, contactStep
   return touched;
 }
 
+async function expandCollapsedSectionsOnPage(page, pushStep) {
+  let expanded = false;
+  for (const frame of page.frames()) {
+    if (isTrackerFrameUrl(frame.url())) continue;
+    // SAP SuccessFactors (Axfood / City Gross / Willys / Hemköp) collapses profile & question sections under "+ Utöka alla avsnitt"
+    const expandAll = frame
+      .locator(
+        'a:has-text("Utöka alla avsnitt"), button:has-text("Utöka alla avsnitt"), span:has-text("Utöka alla avsnitt"), a:has-text("Expand all sections"), button:has-text("Expand all sections"), span:has-text("Expand all sections")'
+      )
+      .first();
+    if (await expandAll.isVisible().catch(() => false)) {
+      await expandAll.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+      await expandAll.click({ timeout: 3000 }).catch(() => {});
+      await page.waitForTimeout(900);
+      expanded = true;
+      pushStep('Utökade alla hopfällda formuläravsnitt');
+      break;
+    }
+  }
+  return expanded;
+}
+
 async function findActiveSubmitButton(page) {
+  const excludeRx =
+    /logga in|sign in|logga ut|sign out|sök jobb|lediga jobb|search|prenumerera|avbryt|cancel|dela|share|linkedin|spara utkast|save draft|tillbaka|back|utöka|minimera|expand|collapse|välj fil|ladda upp|upload|ta bort|delete|remove|alternativ|visa|dölj/i;
+  const highPriorityRx =
+    /skicka\s+ansökan|skicka\s+in|spara\s+och\s+ansök|sök\s+tjänsten|slutför|submit\s+application/i;
+
+  let fallbackMatch = null;
+
   for (const frame of page.frames()) {
     if (isTrackerFrameUrl(frame.url())) continue;
     const candidates = frame.locator(
-      'button[type="submit"], input[type="submit"], button:has-text("Skicka ansökan"), button:has-text("Skicka in"), button:has-text("Sök tjänsten"), button:has-text("Slutför"), button:has-text("Submit application"), button:has-text("Submit"), button:has-text("Skicka")'
+      'button[type="submit"], input[type="submit"], button:has-text("Skicka ansökan"), button:has-text("Skicka in"), button:has-text("Spara och ansök"), button:has-text("Sök tjänsten"), button:has-text("Slutför"), button:has-text("Submit application"), button:has-text("Submit"), button:has-text("Skicka"), button:has-text("Ansök"), button:has-text("Apply"), input[type="button"][value*="Ansök" i], input[type="button"][value*="Skicka" i], input[type="button"][value*="Apply" i], input[type="button"][value*="Submit" i], a[role="button"]:has-text("Ansök"), a[role="button"]:has-text("Skicka"), a[role="button"]:has-text("Apply"), a[role="button"]:has-text("Submit")'
     );
     const count = await candidates.count().catch(() => 0);
     for (let i = count - 1; i >= 0; i--) {
       const btn = candidates.nth(i);
       if (!(await btn.isVisible().catch(() => false))) continue;
       if (!(await btn.isEnabled().catch(() => false))) continue;
-      const isPointerBlocked = await btn
+      const meta = await btn
         .evaluate((el) => {
           let cur = el;
           while (cur && cur !== document.body) {
-            if (window.getComputedStyle(cur).pointerEvents === 'none') return true;
+            if (window.getComputedStyle(cur).pointerEvents === 'none') return { blocked: true };
             cur = cur.parentElement;
           }
-          return false;
+          const inHeaderOrNav = Boolean(el.closest('nav, header, [id*="cookie" i], [class*="cookie" i]'));
+          const isSubmitAttr = (el.getAttribute('type') || '').toLowerCase() === 'submit';
+          const rawTxt = (el.innerText || el.value || el.getAttribute('aria-label') || '')
+            .replace(/\s+/g, ' ')
+            .trim();
+          return { blocked: inHeaderOrNav, isSubmitAttr, rawTxt };
         })
-        .catch(() => false);
-      if (isPointerBlocked) continue;
-      const rawTxt = (
-        (await btn.innerText().catch(() => '')) ||
-        (await btn.getAttribute('value').catch(() => '')) ||
-        ''
-      )
-        .replace(/\s+/g, ' ')
-        .trim();
+        .catch(() => ({ blocked: true }));
+      if (meta.blocked) continue;
+      const rawTxt = meta.rawTxt || '';
       const txt = rawTxt.toLowerCase();
-      if (/logga in|sign in|sök jobb|search|prenumerera|avbryt|cancel|dela|share|linkedin/i.test(txt)) continue;
+      if (!rawTxt && !meta.isSubmitAttr) continue;
+      if (excludeRx.test(txt)) continue;
+      if (/^(spara|save)$/i.test(rawTxt)) continue;
       // Exclude wizard step progression buttons (Nästa / Fortsätt / Next / Continue)
       if (WIZARD_NEXT_RX.test(rawTxt)) continue;
-      return { frame, btn, text: rawTxt };
+      // For non-type="submit" elements (like SuccessFactors <button type="button">Ansök</button>), require clean submit label
+      if (!meta.isSubmitAttr && !SUBMIT_TEXT_RX.test(rawTxt)) continue;
+
+      if (highPriorityRx.test(txt)) {
+        return { frame, btn, text: rawTxt };
+      }
+      if (!fallbackMatch) {
+        fallbackMatch = { frame, btn, text: rawTxt };
+      }
     }
   }
-  return null;
+  return fallbackMatch;
 }
 
 async function clickNextWizardButton(page, stepNum, pushStep) {
@@ -1414,8 +1483,26 @@ async function clickSubmitButtonOnPage(page, pushStep) {
   if (!found) return false;
   await found.btn.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
   await found.btn.click({ timeout: 4000 }).catch(() => {});
-  pushStep('Klickade på Skicka / Ansök-knapp');
-  await page.waitForTimeout(3000);
+  pushStep(`Klickade på Skicka / Ansök-knapp (${found.text || 'Submit'})`);
+  await page.waitForTimeout(2000);
+
+  // If ATS popped a final confirmation modal (e.g. SAP SuccessFactors confirm dialog), confirm it cleanly
+  for (const frame of page.frames()) {
+    if (isTrackerFrameUrl(frame.url())) continue;
+    const dialogConfirm = frame
+      .locator(
+        '[role="dialog"] button:has-text("Skicka"), [role="dialog"] button:has-text("Ansök"), [role="dialog"] button:has-text("Bekräfta"), [role="dialog"] button:has-text("OK"), [role="dialog"] button:has-text("Ja"), .sapMDialog button:has-text("OK"), .sapMDialog button:has-text("Ansök"), .ui-dialog button:has-text("OK"), .ui-dialog button:has-text("Ja")'
+      )
+      .first();
+    if (await dialogConfirm.isVisible().catch(() => false)) {
+      await dialogConfirm.click({ timeout: 3000 }).catch(() => {});
+      pushStep('Bekräftade inskicksdialog');
+      await page.waitForTimeout(2000);
+      break;
+    }
+  }
+
+  await page.waitForTimeout(1000);
   return true;
 }
 
@@ -1875,18 +1962,45 @@ export class AutoApplyEngine {
           if (holder.cancelled) throw new Error('Avbruten av användaren.');
           const axRes = await handleAxfoodLogin(page, payload, pushStep);
           if (axRes.attempted) attemptedAxfoodLogin = true;
-          const inputCount = await page
-            .locator('input[type="email"]:visible, input[type="file"]:visible, textarea:visible')
-            .count()
-            .catch(() => 0);
-          if (inputCount >= 1) break;
+          const alreadyOnAppForm = await page
+            .evaluate(() => {
+              if (/career_ns=job_application/i.test(location.href)) return true;
+              const isVis = (el) => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 || r.height > 0;
+              };
+              const hasAppInputs = Array.from(
+                document.querySelectorAll('input[type="email"], input[type="file"], textarea')
+              ).some(isVis);
+              if (hasAppInputs) return true;
+              const txt = document.body?.innerText || '';
+              return /utöka alla avsnitt|expand all sections/i.test(txt);
+            })
+            .catch(() => false);
+          if (alreadyOnAppForm) break;
 
-          const applyBtn = page
-            .locator(
-              'a:has-text("Ansök om jobbet"), button:has-text("Ansök om jobbet"), a:has-text("Ansök nu"), button:has-text("Ansök nu"), a:has-text("Ansök"), button:has-text("Ansök"), a:has-text("Apply now"), button:has-text("Apply now"), a:has-text("Apply")'
-            )
-            .first();
-          if (!(await applyBtn.isVisible().catch(() => false))) break;
+          const applyCandidates = page.locator(
+            'a:has-text("Ansök om jobbet"), button:has-text("Ansök om jobbet"), a:has-text("Ansök nu"), button:has-text("Ansök nu"), a:has-text("Ansök"), button:has-text("Ansök"), a:has-text("Apply now"), button:has-text("Apply now"), a:has-text("Apply"), button:has-text("Apply")'
+          );
+          const candCount = Math.min(20, await applyCandidates.count().catch(() => 0));
+          let applyBtn = null;
+          for (let ci = 0; ci < candCount; ci++) {
+            const cand = applyCandidates.nth(ci);
+            if (!(await cand.isVisible().catch(() => false))) continue;
+            const okCand = await cand
+              .evaluate((el) => {
+                if (el.closest('nav, header')) return false;
+                const t = (el.innerText || el.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (/ansökningar|linkedin|logga in|sign in/i.test(t)) return false;
+                return /^(ansök(\s+om\s+jobbet|\s+nu|\s+här)?|apply(\s+now|\s+for\s+this\s+job)?)$/i.test(t) || /ansök om|apply now|ansök nu/.test(t);
+              })
+              .catch(() => false);
+            if (okCand) {
+              applyBtn = cand;
+              break;
+            }
+          }
+          if (!applyBtn) break;
 
           const popupPromise = context.waitForEvent('page', { timeout: 3000 }).catch(() => null);
           await applyBtn.click({ timeout: 3500 }).catch(() => {});
@@ -1950,6 +2064,9 @@ export class AutoApplyEngine {
             screenshotBase64: shotBuf ? shotBuf.toString('base64') : ''
           };
         }
+
+        // Expand any collapsed ATS accordion sections (e.g. SAP SuccessFactors "+ Utöka alla avsnitt") before filling
+        await expandCollapsedSectionsOnPage(page, pushStep);
 
         // Multi-step ATS wizard loop (handles single-page forms AND multi-step wizards like Varbi, ReachMee, Workday, Jobylon)
         let totalFilled = 0;
@@ -2173,6 +2290,23 @@ export class AutoApplyEngine {
 
       return await Promise.race([innerPromise, cancelOrTimeout]);
     } catch (err) {
+      const userClosedHandover =
+        isHandover &&
+        /target page, context or browser has been closed|browser has been closed/i.test(err?.message || '');
+      if (userClosedHandover) {
+        return {
+          submitted: false,
+          confirmed: false,
+          cancelled: true,
+          handoverCompleted: true,
+          statusLabel: 'Stängd av användaren',
+          error: '',
+          steps,
+          unansweredQuestions,
+          formSnapshot: [],
+          screenshotBase64: ''
+        };
+      }
       return {
         submitted: false,
         confirmed: false,
