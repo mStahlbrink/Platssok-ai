@@ -65,6 +65,9 @@ const state = {
   retryingFailed: false,
   stopRetryFailed: false,
   settingsDirty: false,
+  trainingOverview: null,
+  trainingScanResults: [],
+  trainingRunning: false,
   pendingClearApplied: false,
   botActiveInModal: false
 };
@@ -332,6 +335,7 @@ function switchView(view) {
     refreshEngineStatus();
     refreshIssueInboxStatus();
     refreshAtsSessionStatus();
+    refreshTrainingOverview();
   }
 }
 
@@ -2342,6 +2346,38 @@ async function addCustomQA(q, a) {
   const saved = await api.saveProfile({ ...state.profile, customQA: list });
   state.profile = saved.profile;
   renderCustomQAList();
+  refreshTrainingOverview();
+}
+
+function renderCustomQAConflicts(qaAudit) {
+  const banner = $('qa-conflict-banner');
+  const dedupBtn = $('qa-dedup-btn');
+  if (!banner) return;
+  const conflicts = qaAudit?.conflicts || [];
+  const duplicates = qaAudit?.duplicates || [];
+  dedupBtn?.classList.toggle('hidden', duplicates.length === 0);
+
+  if (!conflicts.length && !duplicates.length) {
+    banner.classList.add('hidden');
+    banner.innerHTML = '';
+    return;
+  }
+
+  const parts = [];
+  if (conflicts.length) {
+    parts.push(
+      `<strong>${conflicts.length} motsägande svar upptäckta:</strong> ` +
+        conflicts
+          .slice(0, 3)
+          .map((c) => `${escapeHtml(c.topic)} ("${escapeHtml(c.qA)}" = ${escapeHtml(c.aA)} vs "${escapeHtml(c.qB)}" = ${escapeHtml(c.aB)})`)
+          .join(' • ')
+    );
+  }
+  if (duplicates.length) {
+    parts.push(`<strong>${duplicates.length} snarlika dubbletter</strong> — klicka "Rensa dubbletter" för att städa listan.`);
+  }
+  banner.innerHTML = parts.join('<br>');
+  banner.classList.remove('hidden');
 }
 
 function renderCustomQAList() {
@@ -2355,17 +2391,36 @@ function renderCustomQAList() {
   listEl.innerHTML = items
     .map(
       (item, idx) => `<div class="qa-item">
-        <div>
-          <strong>${escapeHtml(item.q)}</strong>
-          <span style="color:var(--text-muted);margin:0 6px;">→</span>
-          <span style="color:var(--success-text);font-weight:700;">${escapeHtml(item.a)}</span>
-        </div>
-        <button type="button" data-del-qa="${idx}" class="btn btn-ghost btn-xs" style="color:var(--danger-text);">
+        <div style="flex: 1.4; min-width: 180px;"><strong>${escapeHtml(item.q)}</strong></div>
+        <span style="color:var(--text-muted);">→</span>
+        <input type="text" class="qa-inline-input" data-edit-qa="${idx}" value="${escapeHtml(item.a)}" title="Redigera svaret direkt och tryck Enter">
+        <button type="button" data-del-qa="${idx}" class="btn btn-ghost btn-xs" style="color:var(--danger-text);" title="Ta bort">
           ${icon('x', 13)}
         </button>
       </div>`
     )
     .join('');
+
+  const commitInlineEdit = async (idx, val) => {
+    const cleanA = String(val || '').trim();
+    const list = [...(state.profile.customQA || [])];
+    if (!list[idx] || !cleanA || list[idx].a === cleanA) return;
+    list[idx] = { ...list[idx], a: cleanA };
+    const saved = await api.saveProfile({ ...state.profile, customQA: list });
+    state.profile = saved.profile;
+    showToast('Uppdaterade svar i AI-minne!', 'success');
+    refreshTrainingOverview();
+  };
+
+  listEl.querySelectorAll('[data-edit-qa]').forEach((inp) => {
+    inp.addEventListener('change', () => commitInlineEdit(Number(inp.dataset.editQa), inp.value));
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        inp.blur();
+      }
+    });
+  });
 
   listEl.querySelectorAll('[data-del-qa]').forEach((b) => {
     b.addEventListener('click', async () => {
@@ -2374,39 +2429,275 @@ function renderCustomQAList() {
       const saved = await api.saveProfile({ ...state.profile, customQA: next });
       state.profile = saved.profile;
       renderCustomQAList();
+      refreshTrainingOverview();
     });
   });
 }
 
+async function refreshTrainingOverview() {
+  try {
+    const ov = await api.getTrainingOverview();
+    state.trainingOverview = ov;
+    const r = ov?.readiness || { coveredCount: 0, totalCount: 28, percent: 0, items: [] };
+    if ($('ats-readiness-badge')) {
+      $('ats-readiness-badge').textContent = `${r.coveredCount} / ${r.totalCount} (${r.percent}%)`;
+      $('ats-readiness-badge').className = `badge ${r.percent >= 80 ? 'badge-success' : r.percent >= 50 ? 'badge-accent' : 'badge-warn'}`;
+    }
+    if ($('ats-readiness-bar')) {
+      $('ats-readiness-bar').style.width = `${r.percent}%`;
+    }
+    if ($('train-scanned-count')) {
+      $('train-scanned-count').textContent = String(ov?.scannedTotal || 0);
+    }
+    renderAtsReadinessPack();
+    renderHistoryHarvest(ov?.historyQuestions || []);
+    renderCustomQAConflicts(ov?.qaAudit);
+  } catch {}
+}
+
+function renderAtsReadinessPack() {
+  const listEl = $('ats-pack-list');
+  if (!listEl) return;
+  const items = state.trainingOverview?.readiness?.items || [];
+  const onlyUnanswered = Boolean($('ats-pack-unanswered-only')?.checked);
+  const visible = onlyUnanswered ? items.filter((i) => !i.covered) : items;
+
+  if (!visible.length) {
+    listEl.innerHTML = `<div class="success-banner">Alla ${items.length} svenska ATS-basfrågor är täckta i din profil och ditt AI-minne!</div>`;
+    return;
+  }
+
+  const byCat = new Map();
+  for (const item of visible) {
+    if (!byCat.has(item.category)) byCat.set(item.category, []);
+    byCat.get(item.category).push(item);
+  }
+
+  listEl.innerHTML = [...byCat.entries()]
+    .map(
+      ([cat, catItems]) => `<div class="train-cat-group">
+        <div class="train-cat-header">
+          <span>${escapeHtml(cat)}</span>
+          <span class="badge badge-neutral" style="font-size:10px;">${catItems.length} st</span>
+        </div>
+        <div class="train-cat-body">
+          ${catItems
+            .map((item) => {
+              const opts = (item.quickOptions || ['Ja', 'Nej'])
+                .map(
+                  (opt) =>
+                    `<button type="button" class="quick-chip-btn ${item.suggestedAnswer === opt ? 'selected' : ''}" data-chip-target="core-inp-${escapeHtml(item.id)}" data-chip-val="${escapeHtml(opt)}">${escapeHtml(opt)}</button>`
+                )
+                .join('');
+              return `<div class="train-q-card ${item.covered ? 'covered' : ''}">
+                <div class="row-between" style="gap:6px;">
+                  <div style="font-size:12.5px;font-weight:600;">${escapeHtml(item.question)}</div>
+                  <div class="row" style="gap:5px;">
+                    ${item.jobSpecific ? '<span class="badge badge-warn" style="font-size:10px;">Beror på jobb/ort</span>' : ''}
+                    ${item.covered ? `<span class="badge badge-success" style="font-size:10px;">Täckt (${item.coveredBy === 'profile' ? 'Profil' : 'AI-minne'})</span>` : ''}
+                  </div>
+                </div>
+                <div class="row" style="gap:5px;">${opts}</div>
+                <div class="row" style="gap:6px;">
+                  <input type="text" id="core-inp-${escapeHtml(item.id)}" data-core-q="${escapeHtml(item.question)}" value="${escapeHtml(item.covered ? item.currentAnswer : item.suggestedAnswer)}" class="input" style="flex:1;padding:5.5px 10px;font-size:12px;">
+                  <button type="button" data-core-save="core-inp-${escapeHtml(item.id)}" class="btn btn-primary btn-xs">Spara</button>
+                </div>
+              </div>`;
+            })
+            .join('')}
+        </div>
+      </div>`
+    )
+    .join('');
+
+  wireTrainingChipsAndButtons(listEl);
+}
+
+function renderHistoryHarvest(questions = []) {
+  const card = $('history-harvest-card');
+  const listEl = $('history-harvest-list');
+  const badge = $('history-harvest-badge');
+  if (!card || !listEl) return;
+
+  if (!questions.length) {
+    card.classList.add('hidden');
+    return;
+  }
+  card.classList.remove('hidden');
+  if (badge) badge.textContent = `${questions.length} olösta`;
+
+  listEl.innerHTML = questions
+    .map((q, i) => {
+      const inpId = `hist-q-${i}`;
+      const chips = (q.options?.length ? q.options : ['Ja', 'Nej'])
+        .map((opt) => `<button type="button" class="quick-chip-btn" data-chip-target="${inpId}" data-chip-val="${escapeHtml(opt)}">${escapeHtml(opt)}</button>`)
+        .join('');
+      return `<div class="train-q-card">
+        <div class="row-between" style="gap:6px;">
+          <div style="font-size:12.5px;font-weight:600;">${escapeHtml(q.question)}</div>
+          <span class="badge badge-warn" style="font-size:10px;">${escapeHtml(q.sampleEmployer || 'Sökta jobb')}${q.count > 1 ? ` ×${q.count}` : ''}</span>
+        </div>
+        <div class="row" style="gap:5px;">${chips}</div>
+        <div class="row" style="gap:6px;">
+          <input type="text" id="${inpId}" data-hist-q="${escapeHtml(q.question)}" value="" placeholder="Välj ett alternativ ovan eller skriv ditt svar..." class="input" style="flex:1;padding:5.5px 10px;font-size:12px;">
+          <button type="button" data-core-save="${inpId}" class="btn btn-primary btn-xs">Spara</button>
+          <button type="button" data-dismiss-q="${escapeHtml(q.question)}" class="btn btn-ghost btn-xs">Hoppa över</button>
+        </div>
+      </div>`;
+    })
+    .join('');
+
+  wireTrainingChipsAndButtons(listEl);
+}
+
+function wireTrainingChipsAndButtons(rootEl) {
+  rootEl.querySelectorAll('[data-chip-target]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const inp = $(btn.dataset.chipTarget);
+      if (inp) inp.value = btn.dataset.chipVal || '';
+      const parent = btn.closest('.train-q-card');
+      parent?.querySelectorAll('.quick-chip-btn').forEach((c) => c.classList.remove('selected'));
+      btn.classList.add('selected');
+    });
+  });
+  rootEl.querySelectorAll('[data-core-save]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const inp = $(btn.dataset.coreSave);
+      const q = inp?.dataset.coreQ || inp?.dataset.histQ || inp?.dataset.trainQ || '';
+      const ans = inp?.value?.trim() || '';
+      if (!q || !ans) return showToast('Välj eller skriv ett svar först.', 'warn');
+      await addCustomQA(q, ans);
+      btn.closest('.train-q-card')?.remove();
+      showToast('Sparat i AI-minne!', 'success');
+    });
+  });
+  rootEl.querySelectorAll('[data-dismiss-q]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const q = btn.dataset.dismissQ;
+      const res = await api.dismissTrainingQuestion(q);
+      if (res?.settings) state.settings = res.settings;
+      if (res?.overview) state.trainingOverview = res.overview;
+      btn.closest('.train-q-card')?.remove();
+      showToast('Frågan hoppades över (frågas per jobb istället).', 'info');
+      refreshTrainingOverview();
+    });
+  });
+}
+
+function renderTrainingScanResults(questions = []) {
+  const listEl = $('train-questions-list');
+  const saveWrap = $('train-save-all-wrap');
+  if (!listEl) return;
+
+  state.trainingScanResults = questions;
+  if (!questions.length) {
+    listEl.innerHTML =
+      '<div class="success-banner">Inga nya obesvarade kontrollfrågor hittades i denna omgång — ditt AI-minne täcker redan bra!</div>';
+    saveWrap?.classList.add('hidden');
+    return;
+  }
+
+  const byCat = new Map();
+  for (const q of questions) {
+    const cat = q.category || 'Praktiskt & Pendling';
+    if (!byCat.has(cat)) byCat.set(cat, []);
+    byCat.get(cat).push(q);
+  }
+
+  let globalIdx = 0;
+  listEl.innerHTML = [...byCat.entries()]
+    .map(
+      ([cat, catQs]) => `<div class="train-cat-group">
+        <div class="train-cat-header">
+          <span>${escapeHtml(cat)}</span>
+          <span class="badge badge-accent" style="font-size:10px;">${catQs.length} förslag</span>
+        </div>
+        <div class="train-cat-body">
+          ${catQs
+            .map((item) => {
+              const i = globalIdx++;
+              const inpId = `train-ans-${i}`;
+              const isLive = item.source === 'live-form';
+              const opts = (item.quickOptions?.length ? item.quickOptions : ['Ja', 'Nej'])
+                .map(
+                  (opt) =>
+                    `<button type="button" class="quick-chip-btn ${item.suggestedAnswer === opt ? 'selected' : ''}" data-chip-target="${inpId}" data-chip-val="${escapeHtml(opt)}">${escapeHtml(opt)}</button>`
+                )
+                .join('');
+              return `<div class="train-q-card">
+                <div class="row-between" style="gap:6px;">
+                  <div style="font-size:12.5px;font-weight:600;">${escapeHtml(item.question || '')}</div>
+                  <div class="row" style="gap:5px;">
+                    ${
+                      isLive
+                        ? `<span class="badge badge-success" style="font-size:10px;">Riktigt ATS-formulär${item.sampleEmployer ? ` (${escapeHtml(item.sampleEmployer)})` : ''}</span>`
+                        : '<span class="badge badge-neutral" style="font-size:10px;">Annonsanalys</span>'
+                    }
+                    ${item.jobSpecific ? '<span class="badge badge-warn" style="font-size:10px;">Jobbspecifik — kan hoppas över</span>' : ''}
+                  </div>
+                </div>
+                <div class="row" style="gap:5px;">${opts}</div>
+                <div class="row" style="gap:6px;">
+                  <input type="text" id="${inpId}" data-train-q="${escapeHtml(item.question || '')}" value="${escapeHtml(item.jobSpecific ? '' : item.suggestedAnswer || '')}" placeholder="${item.jobSpecific ? 'Jobbspecifik — lämna tom eller klicka Hoppa över' : 'Ditt svar...'}" class="input" style="flex:1;padding:5.5px 10px;font-size:12px;">
+                  <button type="button" data-core-save="${inpId}" class="btn btn-primary btn-xs">Spara</button>
+                  <button type="button" data-dismiss-q="${escapeHtml(item.question || '')}" class="btn btn-ghost btn-xs" title="Spara inte generellt — låt boten fråga per jobb">Hoppa över</button>
+                </div>
+              </div>`;
+            })
+            .join('')}
+        </div>
+      </div>`
+    )
+    .join('');
+
+  wireTrainingChipsAndButtons(listEl);
+  saveWrap?.classList.remove('hidden');
+}
+
 async function runTraining200Scan() {
+  if (state.trainingRunning) return;
   const statusEl = $('train-status');
   const listEl = $('train-questions-list');
   const saveWrap = $('train-save-all-wrap');
   const btn = $('train-scan-btn');
+  const cancelBtn = $('train-cancel-btn');
+  const mode = $('train-mode')?.value || 'broad';
+  const scope = $('train-scope')?.value || 'region';
 
+  state.trainingRunning = true;
   if (btn) btn.disabled = true;
+  cancelBtn?.classList.remove('hidden');
   if (listEl) listEl.innerHTML = '';
   saveWrap?.classList.add('hidden');
-  if (statusEl) statusEl.textContent = 'Hämtar 200 aktuella annonser från Arbetsförmedlingen och analyserar med Gemini...';
+  if (statusEl) {
+    statusEl.textContent =
+      mode === 'deep'
+        ? 'Startar djup AI-träning (annonser + lässkyddad ATS-formulärskanner)...'
+        : mode === 'broad'
+          ? 'Hämtar upp till 500 nya annonser över flera branscher och analyserar med Gemini AI...'
+          : 'Hämtar 200 nya annonser och analyserar med Gemini AI...';
+  }
 
   try {
-    const res = await api.scanTrainingQuestions({ regions: state.selectedRegions });
-    if (statusEl) {
-      statusEl.textContent = `Skannade ${res.scannedCount} realistiska annonser (${res.model || 'Gemini'}). Granska och spara till AI-minne:`;
+    const res = await api.scanTrainingQuestions({ regions: state.selectedRegions, mode, scope });
+    if (res.overview) {
+      state.trainingOverview = res.overview;
+      if ($('train-scanned-count')) $('train-scanned-count').textContent = String(res.overview.scannedTotal || 0);
     }
-    listEl.innerHTML = (res.questions || [])
-      .map(
-        (item, i) => `<div class="sub-panel">
-          <label for="train-ans-${i}" class="field-label">${escapeHtml(item.question || '')}</label>
-          <input type="text" id="train-ans-${i}" data-train-q="${escapeHtml(item.question || '')}" value="${escapeHtml(item.suggestedAnswer || '')}" class="input">
-        </div>`
-      )
-      .join('');
-    saveWrap?.classList.remove('hidden');
+    const formNote =
+      mode === 'deep'
+        ? ` + ${res.crawledForms || 0} riktiga ATS-formulär (${res.liveQuestionCount || 0} formulärfrågor)`
+        : '';
+    if (statusEl) {
+      statusEl.textContent = `Klart! Skannade ${res.scannedCount} realistiska annonser (${res.freshCount || 0} nya)${formNote} via ${res.model || 'Gemini'} — hittade ${(res.questions || []).length} nya frågor:`;
+    }
+    renderTrainingScanResults(res.questions || []);
   } catch (err) {
     if (statusEl) statusEl.innerHTML = `<div class="error-banner">${escapeHtml(err.message)}</div>`;
   } finally {
+    state.trainingRunning = false;
     if (btn) btn.disabled = false;
+    cancelBtn?.classList.add('hidden');
   }
 }
 
@@ -2853,11 +3144,11 @@ function bindEvents() {
   // Settings & Profile
   $('save-profile-btn')?.addEventListener('click', () => saveProfileAndSettings(false));
   $('view-settings')?.addEventListener('input', (e) => {
-    if (e.target.closest('#cvp-name, #cvp-keywords, #qa-new-q, #qa-new-a, #backup-include-secrets')) return;
+    if (e.target.closest('#cvp-name, #cvp-keywords, #qa-new-q, #qa-new-a, #backup-include-secrets, #ats-pack-list, #history-harvest-list, #train-questions-list, #qa-list')) return;
     setSettingsDirty(true);
   });
   $('view-settings')?.addEventListener('change', (e) => {
-    if (e.target.closest('#cvp-name, #cvp-keywords, #qa-new-q, #qa-new-a, #backup-include-secrets, #admin-auto-submit-toggle, #admin-show-browser-toggle, #admin-auto-report-toggle, #admin-tray-toggle, #admin-autostart-toggle')) return;
+    if (e.target.closest('#cvp-name, #cvp-keywords, #qa-new-q, #qa-new-a, #backup-include-secrets, #ats-pack-list, #history-harvest-list, #train-questions-list, #qa-list, #ats-pack-unanswered-only, #train-mode, #train-scope, #admin-auto-submit-toggle, #admin-show-browser-toggle, #admin-auto-report-toggle, #admin-tray-toggle, #admin-autostart-toggle')) return;
     setSettingsDirty(true);
   });
   $('toggle-apikey-btn')?.addEventListener('click', () => {
@@ -2946,18 +3237,74 @@ function bindEvents() {
     showToast('Alla dolda jobb återställdes!', 'info');
   });
 
+  $('ats-pack-unanswered-only')?.addEventListener('change', renderAtsReadinessPack);
+  $('ats-pack-save-all-btn')?.addEventListener('click', async () => {
+    let count = 0;
+    const list = Array.isArray(state.profile.customQA) ? [...state.profile.customQA] : [];
+    for (const inp of document.querySelectorAll('#ats-pack-list [data-core-q]')) {
+      const ans = inp.value.trim();
+      const q = inp.dataset.coreQ;
+      if (!q || !ans) continue;
+      const existing = list.find((x) => x.q.toLowerCase() === q.toLowerCase());
+      if (existing) existing.a = ans;
+      else list.unshift({ q, a: ans });
+      count++;
+    }
+    if (!count) return showToast('Inga ifyllda basfrågor att spara.', 'warn');
+    const saved = await api.saveProfile({ ...state.profile, customQA: list });
+    state.profile = saved.profile;
+    renderCustomQAList();
+    await refreshTrainingOverview();
+    showToast(`Sparade ${count} ATS-basfrågor till AI-minne!`, 'success');
+  });
+
+  $('qa-dedup-btn')?.addEventListener('click', async () => {
+    const dups = state.trainingOverview?.qaAudit?.duplicates || [];
+    if (!dups.length) return;
+    const removeIdx = new Set(dups.map((d) => d.indexB));
+    const next = (state.profile.customQA || []).filter((_, i) => !removeIdx.has(i));
+    const saved = await api.saveProfile({ ...state.profile, customQA: next });
+    state.profile = saved.profile;
+    renderCustomQAList();
+    await refreshTrainingOverview();
+    showToast(`Rensade ${removeIdx.size} dubblett${removeIdx.size === 1 ? '' : 'er'} i AI-minnet!`, 'success');
+  });
+
   $('train-scan-btn')?.addEventListener('click', runTraining200Scan);
+  $('train-cancel-btn')?.addEventListener('click', async () => {
+    await api.cancelTrainingScan();
+    showToast('Avbryter AI-träning...', 'warn');
+  });
+  $('train-reset-btn')?.addEventListener('click', async () => {
+    const res = await api.resetTrainingHistory();
+    if (res?.settings) state.settings = res.settings;
+    if (res?.overview) state.trainingOverview = res.overview;
+    await refreshTrainingOverview();
+    showToast('Nollställde skanningshistorik och överhoppade frågor!', 'info');
+  });
   $('train-save-all-btn')?.addEventListener('click', async () => {
     let count = 0;
-    for (const inp of document.querySelectorAll('[data-train-q]')) {
+    const list = Array.isArray(state.profile.customQA) ? [...state.profile.customQA] : [];
+    for (const inp of document.querySelectorAll('#train-questions-list [data-train-q]')) {
       const ans = inp.value.trim();
       const q = inp.dataset.trainQ;
-      if (q && ans) {
-        await addCustomQA(q, ans);
-        count++;
-      }
+      if (!q || !ans) continue;
+      const existing = list.find((x) => x.q.toLowerCase() === q.toLowerCase());
+      if (existing) existing.a = ans;
+      else list.unshift({ q, a: ans });
+      count++;
     }
+    if (!count) return showToast('Inga ifyllda svar att spara.', 'warn');
+    const saved = await api.saveProfile({ ...state.profile, customQA: list });
+    state.profile = saved.profile;
+    renderCustomQAList();
+    await refreshTrainingOverview();
     showToast(`Sparade ${count} svar till AI-minne!`, 'success');
+  });
+  api.onTrainingProgress(({ message }) => {
+    if (state.trainingRunning && $('train-status') && message) {
+      $('train-status').textContent = message;
+    }
   });
 
   $('recheck-engine-btn')?.addEventListener('click', refreshEngineStatus);

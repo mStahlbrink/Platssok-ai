@@ -53,12 +53,16 @@ contextBridge.exposeInMainWorld('platssokAPI', {
   markRadarSeen: (jobIds) => ipcRenderer.invoke('radar:mark-seen', jobIds),
   getOccupationFields: () => ipcRenderer.invoke('jobs:occupation-fields'),
 
-  // Gemini AI
+  // Gemini AI & AI-Träning 2.0
   testGeminiKey: (apiKey) => ipcRenderer.invoke('gemini:test', apiKey),
   tailorCoverLetter: (job, cvProfileId = '') => ipcRenderer.invoke('gemini:tailor-letter', { job, cvProfileId }),
   generateInterviewPrep: (args) => ipcRenderer.invoke('gemini:interview-prep', args),
   runJobAgent: (opts) => ipcRenderer.invoke('gemini:rank-jobs', opts),
   scanTrainingQuestions: (opts) => ipcRenderer.invoke('gemini:scan-training', opts),
+  getTrainingOverview: () => ipcRenderer.invoke('training:overview'),
+  dismissTrainingQuestion: (question) => ipcRenderer.invoke('training:dismiss', question),
+  resetTrainingHistory: () => ipcRenderer.invoke('training:reset-history'),
+  cancelTrainingScan: () => ipcRenderer.invoke('training:cancel'),
 
   // Built-in Auto-Apply Bot Engine (Playwright) & Saved ATS Sessions
   getEngineStatus: () => ipcRenderer.invoke('bot:status'),
@@ -94,5 +98,10 @@ contextBridge.exposeInMainWorld('platssokAPI', {
     const listener = () => cb();
     ipcRenderer.on('tray:scan-radar', listener);
     return () => ipcRenderer.removeListener('tray:scan-radar', listener);
+  },
+  onTrainingProgress: (cb) => {
+    const listener = (_event, data) => cb(data);
+    ipcRenderer.on('training:progress', listener);
+    return () => ipcRenderer.removeListener('training:progress', listener);
   }
 });

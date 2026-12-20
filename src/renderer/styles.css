@@ -1518,6 +1518,79 @@ body {
   background: var(--accent-soft);
 }
 
+/* ==================== AI-TRÄNING 2.0 & INLINE Q&A ==================== */
+.train-cat-group {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-surface-2);
+  overflow: hidden;
+}
+.train-cat-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 13px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+}
+.train-cat-body {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.train-q-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.train-q-card.covered {
+  opacity: 0.72;
+  border-color: rgba(16, 185, 129, 0.25);
+}
+.quick-chip-btn {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+.quick-chip-btn:hover {
+  border-color: var(--border-accent);
+  color: var(--text-primary);
+}
+.quick-chip-btn.selected {
+  background: var(--accent-soft);
+  border-color: var(--border-accent);
+  color: var(--accent-text);
+}
+.qa-inline-input {
+  flex: 1;
+  min-width: 140px;
+  padding: 4.5px 9px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--success-text);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.qa-inline-input:focus {
+  border-color: var(--border-accent);
+  outline: none;
+}
+
 .toast {
   padding: 10px 14px;
   border-radius: 11px;

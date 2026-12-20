@@ -113,6 +113,9 @@ export const DEFAULT_SETTINGS = {
   lastSearch: null,
   seenRadarJobIds: [],
   lastRadarScanAt: null,
+  dismissedTrainingQuestions: [],
+  trainingScannedJobIds: [],
+  trainingNextOffset: 0,
   autoConfig: {
     q: '',
     region: DEFAULT_REGION_ID,
@@ -322,8 +325,12 @@ export class DesktopStorage {
     if (!Array.isArray(merged.customIncludeKeywords)) merged.customIncludeKeywords = [];
     if (!Array.isArray(merged.savedSearches)) merged.savedSearches = [];
     if (!Array.isArray(merged.seenRadarJobIds)) merged.seenRadarJobIds = [];
+    if (!Array.isArray(merged.dismissedTrainingQuestions)) merged.dismissedTrainingQuestions = [];
+    if (!Array.isArray(merged.trainingScannedJobIds)) merged.trainingScannedJobIds = [];
     merged.hiddenJobIds = merged.hiddenJobIds.slice(0, 1000);
     merged.seenRadarJobIds = merged.seenRadarJobIds.slice(0, 2000);
+    merged.dismissedTrainingQuestions = merged.dismissedTrainingQuestions.slice(0, 300);
+    merged.trainingScannedJobIds = merged.trainingScannedJobIds.slice(0, 2500);
     writeJsonAtomic(this.settingsFile, merged);
     return merged;
   }
@@ -395,6 +402,24 @@ export class DesktopStorage {
     return this.saveSettings({
       seenRadarJobIds: [...set].slice(0, 2000),
       lastRadarScanAt: new Date().toISOString()
+    });
+  }
+
+  dismissTrainingQuestion(question) {
+    const clean = String(question || '').trim();
+    if (!clean) return this.loadSettings();
+    const s = this.loadSettings();
+    const lower = clean.toLowerCase();
+    const cur = Array.isArray(s.dismissedTrainingQuestions) ? s.dismissedTrainingQuestions : [];
+    if (cur.some((x) => String(x).toLowerCase() === lower)) return s;
+    return this.saveSettings({ dismissedTrainingQuestions: [clean, ...cur].slice(0, 300) });
+  }
+
+  resetTrainingHistory() {
+    return this.saveSettings({
+      trainingScannedJobIds: [],
+      trainingNextOffset: 0,
+      dismissedTrainingQuestions: []
     });
   }
 

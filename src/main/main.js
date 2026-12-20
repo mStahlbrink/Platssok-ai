@@ -36,6 +36,12 @@ import {
   resolveDefaultInboxDir,
   shouldAutoReportFailure
 } from './issue-reporter.js';
+import {
+  computeAtsReadiness,
+  harvestUnansweredFromHistory,
+  detectCustomQAConflicts,
+  categorizeQuestionText
+} from './training-service.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -802,18 +808,162 @@ function registerIpcHandlers() {
     return { matches, model, scanned: realistic.length };
   });
 
-  ipcMain.handle('gemini:scan-training', async (_event, { regions = [] } = {}) => {
+  const buildTrainingOverview = () => {
     const profile = storage.loadProfile();
     const settings = storage.loadSettings();
-    const [p1, p2] = await Promise.all([
-      searchJobs({ regions, limit: 100, offset: 0 }),
-      searchJobs({ regions, limit: 100, offset: 100 })
-    ]);
-    const allAds = deduplicateJobs([...p1.hits, ...p2.hits]).filter((j) =>
-      isJobRealisticForProfile(j, profile, settings)
+    const appliedJobs = storage.loadAppliedJobs();
+    return {
+      readiness: computeAtsReadiness(profile),
+      historyQuestions: harvestUnansweredFromHistory(
+        appliedJobs,
+        profile,
+        settings.dismissedTrainingQuestions || []
+      ),
+      qaAudit: detectCustomQAConflicts(profile.customQA || []),
+      scannedTotal: (settings.trainingScannedJobIds || []).length,
+      dismissedCount: (settings.dismissedTrainingQuestions || []).length
+    };
+  };
+
+  ipcMain.handle('training:overview', () => buildTrainingOverview());
+
+  ipcMain.handle('training:dismiss', (_event, question) => {
+    const settings = storage.dismissTrainingQuestion(question);
+    return { ok: true, settings, overview: buildTrainingOverview() };
+  });
+
+  ipcMain.handle('training:reset-history', () => {
+    const settings = storage.resetTrainingHistory();
+    return { ok: true, settings, overview: buildTrainingOverview() };
+  });
+
+  ipcMain.handle('training:cancel', async () => {
+    const stopped = await autoEngine.cancelActiveRun();
+    return { stopped };
+  });
+
+  ipcMain.handle('gemini:scan-training', async (_event, { regions = [], mode = 'broad', scope = 'region' } = {}) => {
+    const profile = storage.loadProfile();
+    const settings = storage.loadSettings();
+    const dismissed = settings.dismissedTrainingQuestions || [];
+    const seenScanned = new Set((settings.trainingScannedJobIds || []).map(String));
+
+    const sendProgress = (msg) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('training:progress', { message: msg });
+      }
+    };
+
+    const effectiveRegions = scope === 'sweden' ? [] : Array.isArray(regions) ? regions : [];
+    const pageCount = mode === 'broad' ? 5 : mode === 'deep' ? 3 : 2;
+    let startOffset = Number(settings.trainingNextOffset) || 0;
+    if (startOffset >= 1500) startOffset = 0;
+
+    sendProgress(`Hämtar upp till ${pageCount * 100} nya annonser från Arbetsförmedlingen...`);
+    const offsets = Array.from({ length: pageCount }, (_, i) => startOffset + i * 100);
+    const pages = await Promise.all(
+      offsets.map((offset) =>
+        searchJobs({ regions: effectiveRegions, limit: 100, offset }).catch(() => ({ hits: [] }))
+      )
     );
-    const { questions, model } = await scanMissingQuestionsWithAI(allAds, profile);
-    return { questions, model, scannedCount: allAds.length };
+    let combinedHits = deduplicateJobs(pages.flatMap((p) => p.hits || []));
+
+    // If advancing offset hit the end of regional ads, wrap back to offset 0 (and mix in multi-branch Sweden ads for broad mode)
+    let nextOffset = startOffset + pageCount * 100;
+    if (combinedHits.length < 40 && startOffset > 0) {
+      startOffset = 0;
+      nextOffset = pageCount * 100;
+      const freshPages = await Promise.all(
+        [0, 100, 200].slice(0, pageCount).map((offset) =>
+          searchJobs({ regions: effectiveRegions, limit: 100, offset }).catch(() => ({ hits: [] }))
+        )
+      );
+      combinedHits = deduplicateJobs([...combinedHits, ...freshPages.flatMap((p) => p.hits || [])]);
+    }
+    if (mode === 'broad' && combinedHits.length < 250 && effectiveRegions.length > 0) {
+      // Supplement with nationwide entry-level retail/service/warehouse ads for broader question diversity
+      const extraQueries = ['butik', 'kundservice', 'lager', 'restaurang'];
+      const extraPages = await Promise.all(
+        extraQueries.map((q) => searchJobs({ q, regions: [], limit: 60, offset: 0 }).catch(() => ({ hits: [] })))
+      );
+      combinedHits = deduplicateJobs([...combinedHits, ...extraPages.flatMap((p) => p.hits || [])]);
+    }
+
+    const realisticAll = combinedHits.filter((j) => isJobRealisticForProfile(j, profile, settings));
+    const unseenRealistic = realisticAll.filter((j) => !seenScanned.has(String(j.id)));
+    const adsForScan = unseenRealistic.length >= 25 ? unseenRealistic : realisticAll;
+
+    // Persist scanned IDs & next offset so repeated scans discover fresh jobs
+    const updatedSeen = [...new Set([...adsForScan.map((j) => String(j.id)), ...seenScanned])].slice(0, 2500);
+    storage.saveSettings({
+      trainingScannedJobIds: updatedSeen,
+      trainingNextOffset: combinedHits.length < pageCount * 60 ? 0 : nextOffset
+    });
+
+    // Optional read-only Live ATS Form Crawler in 'deep' mode
+    let liveQuestions = [];
+    let crawledForms = 0;
+    let formsWithQuestions = 0;
+    if (mode === 'deep') {
+      sendProgress('Startar lässkyddad ATS-formulärskanner (öppnar riktiga formulär utan att skicka något)...');
+      const crawlRes = await autoEngine.crawlFormQuestions(adsForScan, {
+        maxForms: 12,
+        onProgress: ({ current, total, employer, foundCount }) => {
+          sendProgress(`Skannar riktigt ATS-formulär ${current}/${total} (${employer}) — ${foundCount} unika frågor hittade...`);
+        }
+      });
+      crawledForms = crawlRes.crawledCount || 0;
+      formsWithQuestions = crawlRes.formsFound || 0;
+      liveQuestions = (crawlRes.questions || []).map((q) => ({
+        question: q.question,
+        category: categorizeQuestionText(q.question),
+        suggestedAnswer: q.options?.length ? q.options[0] : '',
+        quickOptions: q.options?.length ? q.options : ['Ja', 'Nej'],
+        jobSpecific: /boende|ort|stad|butik|varuhus/i.test(q.question),
+        source: 'live-form',
+        count: q.count || 1,
+        sampleEmployer: q.sampleEmployer || ''
+      }));
+    }
+
+    sendProgress(`Analyserar ${adsForScan.length} annonser med Gemini AI för saknade kontrollfrågor...`);
+    const targetCount = mode === 'broad' ? 26 : mode === 'deep' ? 18 : 16;
+    const { questions: aiQuestions, model } = await scanMissingQuestionsWithAI(adsForScan, profile, {
+      targetCount,
+      dismissed,
+      liveQuestions
+    });
+
+    // Merge live-form questions FIRST, then Gemini ad-scan questions, filtering out already-saved & dismissed
+    const norm = (s) =>
+      String(s || '')
+        .toLowerCase()
+        .replace(/[?!.:,;()*"'–—-]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const skipNorms = new Set([
+      ...(profile.customQA || []).map((x) => norm(x.q)),
+      ...dismissed.map(norm)
+    ]);
+    const mergedQuestions = [];
+    for (const q of [...liveQuestions, ...(aiQuestions || [])]) {
+      const k = norm(q.question);
+      if (!k || skipNorms.has(k)) continue;
+      skipNorms.add(k);
+      mergedQuestions.push(q);
+    }
+
+    return {
+      questions: mergedQuestions,
+      model,
+      mode,
+      scannedCount: adsForScan.length,
+      freshCount: unseenRealistic.length,
+      crawledForms,
+      formsWithQuestions,
+      liveQuestionCount: liveQuestions.length,
+      overview: buildTrainingOverview()
+    };
   });
 
   // Built-in Playwright Auto-Apply Bot Engine

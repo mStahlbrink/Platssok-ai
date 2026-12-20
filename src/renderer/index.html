@@ -662,13 +662,76 @@
                 <div class="card stack">
                   <div class="card-header" style="margin-bottom: 0;">
                     <div>
-                      <h3 class="card-title">AI-träning: Skanna 200 jobbannonser</h3>
-                      <p class="card-subtitle">Hämtar 200 aktuella annonser från Arbetsförmedlingen, jämför mot ditt AI-minne och föreslår vanliga kontrollfrågor att spara.</p>
+                      <h3 class="card-title">Svenskt ATS Baspaket &amp; Bot-täckning</h3>
+                      <p id="ats-readiness-sub" class="card-subtitle">De 28 vanligaste kontrollfrågorna på svenska ansökningsformulär — fyll i saknade så slipper Auto-boten stanna.</p>
                     </div>
-                    <button type="button" id="train-scan-btn" class="btn btn-primary">
-                      <span data-icon="brain"></span>
-                      Skanna 200 annonser
+                    <span id="ats-readiness-badge" class="badge badge-accent">0 / 28</span>
+                  </div>
+                  <div class="progress-track" style="height: 8px;">
+                    <div id="ats-readiness-bar" class="progress-fill" style="width: 0%;"></div>
+                  </div>
+                  <div class="row-between">
+                    <label class="checkbox-label">
+                      <input type="checkbox" id="ats-pack-unanswered-only" checked>
+                      <span>Visa endast obesvarade basfrågor</span>
+                    </label>
+                    <button type="button" id="ats-pack-save-all-btn" class="btn btn-success btn-sm">
+                      <span data-icon="save"></span>
+                      Spara ifyllda basfrågor till AI-minne
                     </button>
+                  </div>
+                  <div id="ats-pack-list" class="stack" style="gap: 10px;"></div>
+                </div>
+
+                <div id="history-harvest-card" class="card stack hidden">
+                  <div class="card-header" style="margin-bottom: 0;">
+                    <div>
+                      <h3 class="card-title">Frågor boten fastnat på tidigare (Sökta jobb)</h3>
+                      <p class="card-subtitle">Riktiga formulärfrågor från dina tidigare ansökningar som saknas i AI-minnet.</p>
+                    </div>
+                    <span id="history-harvest-badge" class="badge badge-warn">0 nya</span>
+                  </div>
+                  <div id="history-harvest-list" class="stack" style="gap: 8px;"></div>
+                </div>
+
+                <div class="card stack">
+                  <div class="card-header" style="margin-bottom: 0;">
+                    <div>
+                      <h3 class="card-title">AI-träning 2.0: Bred skanning &amp; Live ATS-formulär</h3>
+                      <p class="card-subtitle">Skannar nya annonser över fler branscher (utan att upprepa samma 200) och kan läsa av riktiga ansökningsformulär i lässkyddat läge.</p>
+                    </div>
+                    <div class="row" style="gap: 6px;">
+                      <button type="button" id="train-scan-btn" class="btn btn-primary">
+                        <span data-icon="brain"></span>
+                        Starta AI-träning
+                      </button>
+                      <button type="button" id="train-cancel-btn" class="btn btn-danger hidden">
+                        <span data-icon="stop"></span>
+                        Avbryt
+                      </button>
+                    </div>
+                  </div>
+                  <div class="grid-3" style="align-items: end;">
+                    <div>
+                      <label for="train-mode" class="field-label">Skanningsläge</label>
+                      <select id="train-mode" class="select">
+                        <option value="broad" selected>Bred (upp till 500 nya annonser → 25–30 frågor)</option>
+                        <option value="deep">Djup + Live-formulär (300 annonser + 12 riktiga ATS-formulär)</option>
+                        <option value="standard">Snabb (200 nya annonser → 15–18 frågor)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label for="train-scope" class="field-label">Omfattning</label>
+                      <select id="train-scope" class="select">
+                        <option value="region" selected>Mina valda län (från Sök jobb)</option>
+                        <option value="sweden">Hela Sverige (störst bredd)</option>
+                      </select>
+                    </div>
+                    <div class="row" style="justify-content: flex-end;">
+                      <button type="button" id="train-reset-btn" class="btn btn-ghost btn-xs" title="Nollställer skannade annons-ID:n och överhoppade frågor">
+                        Nollställ historik (<span id="train-scanned-count">0</span>)
+                      </button>
+                    </div>
                   </div>
                   <div id="train-status" style="font-size: 12.5px; color: var(--text-secondary);"></div>
                   <div id="train-questions-list" class="stack" style="gap: 10px;"></div>
@@ -823,10 +886,14 @@
                 </div>
 
                 <div class="card stack">
-                  <div>
-                    <h3 class="card-title">Egna sparade svar (AI-minne)</h3>
-                    <p class="card-subtitle">Återkommande kontrollfrågor som boten och Gemini alltid följer exakt.</p>
+                  <div class="row-between">
+                    <div>
+                      <h3 class="card-title">Egna sparade svar (AI-minne)</h3>
+                      <p class="card-subtitle">Återkommande kontrollfrågor som boten och Gemini alltid följer exakt. Du kan redigera alla svar direkt i listan.</p>
+                    </div>
+                    <button type="button" id="qa-dedup-btn" class="btn btn-warn btn-xs hidden">Rensa dubbletter</button>
                   </div>
+                  <div id="qa-conflict-banner" class="warn-banner hidden"></div>
                   <div class="row">
                     <input type="text" id="qa-new-q" class="input" style="flex: 2; min-width: 220px;" placeholder="Fråga (t.ex. Kan du visa utdrag ur belastningsregistret?)">
                     <input type="text" id="qa-new-a" class="input" style="flex: 1; min-width: 140px;" placeholder="Ditt svar (t.ex. Ja)">
@@ -911,7 +978,7 @@
                 <div class="card stack">
                   <div class="card-header" style="margin-bottom: 0;">
                     <div>
-                      <h2 class="card-title">Inbyggd Auto-Apply Motor v4.10</h2>
+                      <h2 class="card-title">Inbyggd Auto-Apply Motor v4.11</h2>
                       <p class="card-subtitle">Stöder moderna ARIA/React-rullgardinsmenyer, flerstegsformulär (Varbi/ReachMee/Workday/Jobylon), Teamtailor, Hybrid Gemini och interaktiv handover.</p>
                     </div>
                     <span id="engine-settings-badge" class="badge badge-neutral">Kontrollerar...</span>

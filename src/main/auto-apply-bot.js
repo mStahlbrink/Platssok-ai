@@ -20,7 +20,7 @@ import { execFile } from 'node:child_process';
 import { chromium } from 'playwright';
 import { createFormattedPdfBuffer } from './pdf-generator.js';
 
-export const ENGINE_VERSION = '4.10';
+export const ENGINE_VERSION = '4.11';
 const JOB_TIMEOUT_MS = 60000;
 const MAX_WIZARD_STEPS = 5;
 const CONFIRM_RX =
@@ -2114,6 +2114,215 @@ export class AutoApplyEngine {
       await holder.browser.close().catch(() => {});
     }
     return true;
+  }
+
+  /**
+   * Strictly read-only live ATS form crawler for AI-träning 2.0.
+   * Opens up to `maxForms` diverse job URLs in headless mode, extracts real screening questions
+   * and option labels without ever typing, uploading, or submitting anything.
+   */
+  async crawlFormQuestions(jobs = [], { maxForms = 12, onProgress } = {}) {
+    if (this.running) {
+      return { ok: false, error: 'Boten är upptagen med en annan körning.', questions: [], crawledCount: 0, formsFound: 0 };
+    }
+
+    // Select diverse web-form URLs (max 2 per domain/employer, skip email-only & Varbi Turnstile)
+    const selected = [];
+    const perHost = new Map();
+    for (const j of Array.isArray(jobs) ? jobs : []) {
+      if (selected.length >= maxForms) break;
+      const url = j?._applyMeta?.url || j?.application_details?.url || '';
+      if (!url || !/^https?:\/\//i.test(url)) continue;
+      if (j?._applyMeta?.type === 'email' && !j?.application_details?.url) continue;
+      if (/varbi\.com/i.test(url)) continue;
+      let host = '';
+      try {
+        host = new URL(url).hostname.replace(/^www\./, '').toLowerCase();
+      } catch {
+        continue;
+      }
+      const key = `${host}|${(j.employer?.name || '').toLowerCase()}`;
+      if ((perHost.get(key) || 0) >= 1) continue;
+      if ((perHost.get(host) || 0) >= 3) continue;
+      perHost.set(key, 1);
+      perHost.set(host, (perHost.get(host) || 0) + 1);
+      selected.push({ url, employer: j.employer?.name || host, headline: j.headline || '' });
+    }
+
+    if (!selected.length) {
+      return { ok: true, questions: [], crawledCount: 0, formsFound: 0, error: '' };
+    }
+
+    const skipStandardRx =
+      /^(förnamn|efternamn|namn|e-?post|email|telefon|mobil|phone|adress|gatuadress|postnummer|ort|stad|land|personnummer|cv|meritförteckning|personligt\s+brev|cover\s+letter|linkedin|hemsida|portfolio|samtycke|integritet|gdpr|cookies?|lösenord|password|användarnamn|username)$/i;
+
+    this.running = true;
+    const holder = { browser: null, cancelled: false, abortReject: null };
+    this.activeHolder = holder;
+    const byNorm = new Map();
+    let crawledCount = 0;
+    let formsFound = 0;
+    const overallDeadline = Date.now() + 70000;
+
+    try {
+      const { browser } = await launchBrowserWithFallback(true);
+      holder.browser = browser;
+      const ctxOpts = { locale: 'sv-SE', viewport: { width: 1280, height: 860 } };
+      if (this.sessionFile && fs.existsSync(this.sessionFile)) {
+        ctxOpts.storageState = this.sessionFile;
+      }
+      const context = await browser.newContext(ctxOpts);
+
+      for (let idx = 0; idx < selected.length; idx++) {
+        if (holder.cancelled || Date.now() > overallDeadline) break;
+        const target = selected[idx];
+        crawledCount++;
+        if (typeof onProgress === 'function') {
+          try {
+            onProgress({
+              current: idx + 1,
+              total: selected.length,
+              employer: target.employer,
+              foundCount: byNorm.size
+            });
+          } catch {}
+        }
+
+        let page = null;
+        try {
+          page = await context.newPage();
+          await page.goto(target.url, { waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {});
+          await page.waitForTimeout(900);
+
+          // Dismiss cookie banners passively
+          const cookieBtn = page
+            .locator('button:has-text("Godkänn"), button:has-text("Acceptera"), button:has-text("Accept"), button:has-text("Tillåt alla")')
+            .first();
+          if (await cookieBtn.isVisible().catch(() => false)) {
+            await cookieBtn.click({ timeout: 1500 }).catch(() => {});
+            await page.waitForTimeout(300);
+          }
+
+          // If landing on a job description page without form fields yet, click one safe Apply entry link
+          const initialInputs = await page
+            .locator('input:not([type="hidden"]):not([type="search"]), select, textarea, [role="radiogroup"], [role="combobox"]')
+            .count()
+            .catch(() => 0);
+          if (initialInputs < 2) {
+            const entry = page
+              .locator('a:has-text("Ansök"), a:has-text("Sök jobbet"), a:has-text("Sök tjänsten"), a:has-text("Apply"), button:has-text("Ansök nu"), button:has-text("Sök jobbet")')
+              .first();
+            if (await entry.isVisible().catch(() => false)) {
+              const txt = (await entry.innerText().catch(() => '')).trim();
+              if (txt.length <= 40 && !/skicka|submit|spara|mina ansökningar/i.test(txt)) {
+                await entry.click({ timeout: 3000 }).catch(() => {});
+                await page.waitForLoadState('domcontentloaded', { timeout: 7000 }).catch(() => {});
+                await page.waitForTimeout(1000);
+              }
+            }
+          }
+
+          await expandCollapsedSectionsOnPage(page, () => {});
+
+          let pageHadFormQs = false;
+          for (let fIdx = 0; fIdx < page.frames().length; fIdx++) {
+            const frame = page.frames()[fIdx];
+            if (isTrackerFrameUrl(frame.url())) continue;
+
+            // 1. Standard radios, checkbox groups, selects, text/textarea screening questions
+            const qs = await extractUnansweredQuestionsInFrame(frame, fIdx, 0).catch(() => []);
+            // 2. Also scrape visible ARIA/UI5 combobox labels & already-rendered listbox options passively
+            const comboQs = await frame
+              .evaluate(() => {
+                const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+                const out = [];
+                for (const el of document.querySelectorAll('[role="combobox"], button[aria-haspopup="listbox"]')) {
+                  const r = el.getBoundingClientRect();
+                  if (r.width === 0 && r.height === 0) continue;
+                  const ctrlId = el.getAttribute('aria-controls') || '';
+                  let label = clean(el.getAttribute('aria-label') || '');
+                  if (!label && el.id) {
+                    const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+                    if (lbl) label = clean(lbl.innerText);
+                  }
+                  if (!label) {
+                    const box = el.closest('.RCMFormField, .field, .form-group, fieldset, div');
+                    const lbl = box?.querySelector('label, legend');
+                    if (lbl) label = clean(lbl.innerText);
+                  }
+                  label = label.replace(/^\*+\s*|\s*\*+$/g, '').trim();
+                  if (!label || label.length < 5 || label.length > 220) continue;
+                  let opts = [];
+                  if (ctrlId) {
+                    const lb = document.getElementById(ctrlId);
+                    if (lb) {
+                      opts = Array.from(lb.querySelectorAll('[role="option"]'))
+                        .map((o) => clean(o.textContent || ''))
+                        .filter((t) => t && !/^(ingen markering|välj|select)/i.test(t))
+                        .slice(0, 8);
+                    }
+                  }
+                  out.push({ question: label, options: opts, required: true });
+                }
+                return out;
+              })
+              .catch(() => []);
+
+            for (const q of [...qs, ...comboQs]) {
+              const rawText = String(q?.question || '')
+                .replace(/^\*+\s*|\s*\*+$/g, '')
+                .replace(/\s+/g, ' ')
+                .trim();
+              if (rawText.length < 6 || rawText.length > 220) continue;
+              if (skipStandardRx.test(rawText)) continue;
+              if (/cookie|språk på sidan|site language|landskod|personnummer\s+från\s+land|typ\s+av\s+personnummer|ange\s+personnummer/i.test(rawText)) continue;
+
+              pageHadFormQs = true;
+              const normKey = rawText
+                .toLowerCase()
+                .replace(/[?!.:,;()*"'–—-]/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim();
+              if (!normKey) continue;
+
+              const cleanOpts = (Array.isArray(q.options) ? q.options : [])
+                .map((o) => String(o || '').trim())
+                .filter((o) => o && o.length <= 80 && !/^(välj|select|ingen markering|--)/i.test(o))
+                .slice(0, 8);
+
+              if (!byNorm.has(normKey)) {
+                byNorm.set(normKey, {
+                  question: rawText,
+                  options: cleanOpts,
+                  required: !!q.required,
+                  count: 1,
+                  sampleEmployer: target.employer,
+                  source: 'live-form'
+                });
+              } else {
+                const existing = byNorm.get(normKey);
+                existing.count++;
+                if (!existing.options.length && cleanOpts.length) existing.options = cleanOpts;
+              }
+            }
+          }
+          if (pageHadFormQs) formsFound++;
+        } catch {
+          // Non-fatal: skip unreachable or slow form
+        } finally {
+          if (page) await page.close().catch(() => {});
+        }
+      }
+
+      const questions = [...byNorm.values()].sort((a, b) => b.count - a.count).slice(0, 40);
+      return { ok: true, questions, crawledCount, formsFound, cancelled: holder.cancelled, error: '' };
+    } catch (err) {
+      return { ok: false, questions: [...byNorm.values()], crawledCount, formsFound, cancelled: holder.cancelled, error: err.message };
+    } finally {
+      if (holder.browser) await holder.browser.close().catch(() => {});
+      this.activeHolder = null;
+      this.running = false;
+    }
   }
 
   async run(payload, { onStep } = {}) {

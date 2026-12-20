@@ -40,6 +40,11 @@ import {
   sanitizeText,
   shouldAutoReportFailure
 } from '../src/main/issue-reporter.js';
+import {
+  computeAtsReadiness,
+  harvestUnansweredFromHistory,
+  detectCustomQAConflicts
+} from '../src/main/training-service.js';
 
 test('PDF generator preserves Swedish åäöÅÄÖ via WinAnsiEncoding and wraps long paragraphs across pages', () => {
   const longPara =
@@ -1469,5 +1474,146 @@ test('v4.7 application pipeline stages, Aktivitetsrapport CSV, multi-CV profiles
     assert.equal(store.ensureCvPdf(restored.profile).name, 'Mitt_CV.pdf');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v4.8 AI-träning 2.0: ATS Readiness Pack, history harvest, conflict/duplicate detector & dismissed persistence', () => {
+  const profile = {
+    age: '23',
+    license: 'Inget körkort',
+    startDate: 'Omgående',
+    shiftWeekend: 'Ja',
+    shiftEvening: 'Ja',
+    shiftEarlyMorning: 'Ja',
+    salesServiceExp: '3-Längre än 1 år',
+    customQA: [
+      { q: 'Kan du visa utdrag ur belastningsregistret?', a: 'Ja' },
+      { q: 'Kan du arbeta helger?', a: 'Ja' },
+      { q: 'Vill du jobba helg?', a: 'Nej' },
+      { q: 'Kan du visa utdrag ur belastningsregistret', a: 'Ja' }
+    ]
+  };
+
+  const readiness = computeAtsReadiness(profile);
+  assert.equal(readiness.totalCount, 28);
+  assert.ok(readiness.coveredCount >= 9, `Expected >=9 covered items from profile + QA, got ${readiness.coveredCount}`);
+  const over20 = readiness.items.find((i) => i.id === 'core_over20');
+  assert.equal(over20.covered, true);
+  assert.equal(over20.currentAnswer, 'Ja');
+  const ownCar = readiness.items.find((i) => i.id === 'core_own_car');
+  assert.equal(ownCar.covered, true);
+  assert.equal(ownCar.currentAnswer, 'Nej');
+
+  const audit = detectCustomQAConflicts(profile.customQA);
+  assert.ok(audit.conflicts.some((c) => c.topic === 'Helgarbete'), 'Should detect Ja vs Nej weekend conflict');
+  assert.ok(audit.duplicates.length >= 1, 'Should detect duplicate criminal-record question');
+
+  const history = [
+    {
+      employer: 'Butik A',
+      unansweredQuestions: [
+        { question: 'Kan du visa utdrag ur belastningsregistret?', options: ['Ja', 'Nej'] },
+        { question: 'Har du utbildning inom livsmedelshygien?', options: ['Ja', 'Nej'] },
+        { question: 'Kan du bo i Visby i sommar?', options: ['Ja', 'Nej'] }
+      ]
+    },
+    {
+      employer: 'Butik B',
+      unansweredQuestions: [
+        { question: 'Har du utbildning inom livsmedelshygien?', options: ['Ja', 'Nej'] }
+      ]
+    }
+  ];
+  const harvested = harvestUnansweredFromHistory(history, profile, ['Kan du bo i Visby i sommar?']);
+  assert.equal(harvested.length, 1, 'Should skip answered and dismissed questions and deduplicate');
+  assert.equal(harvested[0].question, 'Har du utbildning inom livsmedelshygien?');
+  assert.equal(harvested[0].count, 2);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'platssok-v48-'));
+  try {
+    const store = new DesktopStorage(tmpDir);
+    store.dismissTrainingQuestion('Kan du bo i Visby i sommar?');
+    assert.equal(store.loadSettings().dismissedTrainingQuestions.length, 1);
+    store.resetTrainingHistory();
+    assert.equal(store.loadSettings().dismissedTrainingQuestions.length, 0);
+    assert.equal(store.loadSettings().trainingNextOffset, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v4.8 read-only live ATS form crawler extracts screening questions & options without submitting', async (t) => {
+  if (!detectBrowserEngine().available) {
+    t.skip('No local Chromium/Edge/Chrome available in this environment');
+    return;
+  }
+
+  let formSubmitted = false;
+  const formHtml = `<!DOCTYPE html>
+  <html lang="sv"><body>
+    <form id="ats-form" action="/submit" method="POST">
+      <label for="fn">Förnamn *</label>
+      <input type="text" id="fn" name="first_name" required />
+      <label for="em">E-post *</label>
+      <input type="email" id="em" name="email" required />
+
+      <fieldset>
+        <legend>Har du tidigare kassavana? *</legend>
+        <label><input type="radio" name="q_pos" value="ja" required /> Ja</label>
+        <label><input type="radio" name="q_pos" value="nej" /> Nej</label>
+      </fieldset>
+
+      <div class="field">
+        <label for="q_shift">Vilket skift föredrar du? *</label>
+        <select id="q_shift" name="q_shift" required>
+          <option value="">Välj...</option>
+          <option value="dag">Dagtid</option>
+          <option value="kvall">Kväll &amp; helg</option>
+          <option value="flex">Flexibel</option>
+        </select>
+      </div>
+
+      <button type="submit">Skicka ansökan</button>
+    </form>
+  </body></html>`;
+
+  const server = http.createServer((req, res) => {
+    if (req.url === '/submit') {
+      formSubmitted = true;
+      res.writeHead(200);
+      res.end('SUBMITTED');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(formHtml);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const engine = new AutoApplyEngine(null);
+
+  try {
+    const res = await engine.crawlFormQuestions(
+      [
+        {
+          id: 'crawl-1',
+          headline: 'Butikssäljare',
+          employer: { name: 'Exempelbutiken AB' },
+          application_details: { url: `http://127.0.0.1:${port}/apply` }
+        }
+      ],
+      { maxForms: 3 }
+    );
+    assert.equal(res.ok, true, `Crawler error: ${res.error}`);
+    assert.equal(res.crawledCount, 1);
+    assert.equal(res.formsFound, 1);
+    assert.equal(formSubmitted, false, 'Read-only crawler must NEVER submit a form');
+    const qTexts = res.questions.map((q) => q.question);
+    assert.ok(qTexts.some((q) => /kassavana/i.test(q)), `Expected kassavana question, got: ${JSON.stringify(qTexts)}`);
+    assert.ok(qTexts.some((q) => /skift/i.test(q)), `Expected skift question, got: ${JSON.stringify(qTexts)}`);
+    assert.ok(!qTexts.some((q) => /^förnamn$/i.test(q)), 'Must skip standard Förnamn contact input');
+    const shiftQ = res.questions.find((q) => /skift/i.test(q.question));
+    assert.ok(shiftQ.options.includes('Dagtid') && shiftQ.options.includes('Flexibel'), 'Should capture real select options');
+  } finally {
+    server.close();
   }
 });

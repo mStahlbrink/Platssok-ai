@@ -649,30 +649,103 @@ export async function scoreBatchJobsWithAI(jobs, profile) {
   }
 }
 
-export async function scanMissingQuestionsWithAI(ads, profile) {
+export async function scanMissingQuestionsWithAI(
+  ads,
+  profile,
+  { targetCount = 24, dismissed = [], liveQuestions = [] } = {}
+) {
+  const sampleCount = Math.min(140, Math.max(40, ads.length));
   const sampleSummary = ads
-    .slice(0, 60)
-    .map((j) => `${j.headline}: ${(j.description?.text || '').slice(0, 180)}`)
+    .slice(0, sampleCount)
+    .map((j) => {
+      const emp = j.employer?.name ? ` (${j.employer.name})` : '';
+      const occ = j.occupation?.label ? ` [${j.occupation.label}]` : '';
+      const snippet = (j.description?.text || '').replace(/\s+/g, ' ').slice(0, 140);
+      return `- ${j.headline}${emp}${occ}: ${snippet}`;
+    })
     .join('\n');
+
   const knownQA = (profile.customQA || []).map((x) => `${x.q} = ${x.a}`).join('; ');
+  const dismissedList = (Array.isArray(dismissed) ? dismissed : []).slice(0, 40).join('; ');
+  const liveList = (Array.isArray(liveQuestions) ? liveQuestions : [])
+    .map((q) => q.question || '')
+    .filter(Boolean)
+    .slice(0, 35)
+    .join('; ');
+
+  const wantedMin = Math.max(10, Math.min(28, Number(targetCount) || 20));
+  const wantedMax = Math.min(32, wantedMin + 5);
 
   const prompt = [
-    'Du tränar en automatisk jobbansökningsbot för svenska jobb (butik, service, hotell, lager, kundservice).',
-    `Redan kända fakta om sökanden: Ålder ${profile.age || ''}, Körkort: ${profile.license || ''}, Truckkort: ${profile.forklift || ''}, Arbetstillstånd: ${profile.workPermit || ''}, Start: ${profile.startDate || ''}, Sälj/service: ${profile.salesServiceExp || ''}, Dagligvaruhandel: ${profile.groceryExp || ''}, Sparade Q&A: ${knownQA}.`,
-    `Exempel på ${ads.length} aktuella jobbannonser:\n${sampleSummary.slice(0, 6500)}`,
-    'Identifiera 8–10 vanliga kontrollfrågor i svenska ansökningsformulär som INTE redan är besvarade ovan (t.ex. belastningsregister, kassavana, språk, referenser, fysiskt arbete, kväll/natt, sysselsättningsgrad).',
-    'Returnera ENDAST en JSON-array med objekt: [{"question":"Frågan på svenska","suggestedAnswer":"Förslag på kort svar"}]'
-  ].join('\n\n');
+    'Du tränar en automatisk jobbansökningsbot för svenska jobb (butik, service, hotell, restaurang, lager, logistik, kundtjänst, administration).',
+    `Redan kända fakta om sökanden: Ålder ${profile.age || ''}, Ort: ${profile.city || ''}, Körkort: ${profile.license || ''}, Truckkort: ${profile.forklift || ''}, Arbetstillstånd: ${profile.workPermit || ''}, Start: ${profile.startDate || ''}, Sälj/service: ${profile.salesServiceExp || ''}, Dagligvaruhandel: ${profile.groceryExp || ''}.`,
+    knownQA ? `Redan sparade Q&A (upprepa INTE dessa):\n${knownQA.slice(0, 3500)}` : '',
+    dismissedList ? `Frågor användaren valt att hoppa över (upprepa INTE dessa):\n${dismissedList.slice(0, 1500)}` : '',
+    liveList ? `Frågor som redan hittades i riktiga formulär (upprepa INTE dessa):\n${liveList.slice(0, 1500)}` : '',
+    `Exempel på ${ads.length} aktuella jobbannonser:\n${sampleSummary.slice(0, 13000)}`,
+    '',
+    `UPPGIFT: Identifiera ${wantedMin}–${wantedMax} konkreta, återkommande kontrollfrågor som svenska ATS-formulär (Teamtailor, Axfood, ICA, Coop, ReachMee, Jobylon, Varbi) brukar ställa för dessa roller och som INTE redan är besvarade ovan.`,
+    'Gruppera varje fråga i exakt en av dessa 4 kategorier:',
+    '- "Skift & Tillgänglighet"',
+    '- "Krav & Behörigheter"',
+    '- "Erfarenhet & Verktyg"',
+    '- "Praktiskt & Pendling"',
+    'För varje fråga: ange 2–4 korta svarsalternativ i "quickOptions" (t.ex. ["Ja","Nej"] eller ["Heltid","Deltid","Flexibel"]), ett sanningsenligt "suggestedAnswer" baserat på sökandens profil, och sätt "jobSpecific": true om svaret beror på vilket företag/ort jobbet gäller (t.ex. boende på annan ort eller specifik butik).',
+    'Returnera ENDAST en JSON-array: [{"question":"...","category":"...","suggestedAnswer":"...","quickOptions":["Ja","Nej"],"jobSpecific":false}]'
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 
-  const { text, model } = await callGemini(prompt, {
-    apiKey: profile.apiKey,
-    expectJson: true
-  });
-  const parsed = parseGeminiJson(text);
+  const schema = {
+    type: 'ARRAY',
+    items: {
+      type: 'OBJECT',
+      properties: {
+        question: { type: 'STRING' },
+        category: { type: 'STRING' },
+        suggestedAnswer: { type: 'STRING' },
+        quickOptions: { type: 'ARRAY', items: { type: 'STRING' } },
+        jobSpecific: { type: 'BOOLEAN' }
+      },
+      required: ['question', 'category', 'suggestedAnswer', 'quickOptions', 'jobSpecific']
+    }
+  };
+
+  let parsed = null;
+  let model = null;
+  try {
+    const res = await callGemini(prompt, { apiKey: profile.apiKey, expectJson: true, responseSchema: schema });
+    parsed = parseGeminiJson(res.text);
+    model = res.model;
+  } catch {
+    const res = await callGemini(prompt, { apiKey: profile.apiKey, expectJson: true });
+    parsed = parseGeminiJson(res.text);
+    model = res.model;
+  }
+
   if (!Array.isArray(parsed)) {
     throw new Error('Gemini returnerade inga giltiga frågor.');
   }
-  return { questions: parsed, model };
+  const validCats = new Set([
+    'Skift & Tillgänglighet',
+    'Krav & Behörigheter',
+    'Erfarenhet & Verktyg',
+    'Praktiskt & Pendling'
+  ]);
+  const questions = parsed
+    .filter((x) => x && String(x.question || '').trim().length >= 5)
+    .map((x) => ({
+      question: String(x.question).trim().slice(0, 200),
+      category: validCats.has(x.category) ? x.category : 'Praktiskt & Pendling',
+      suggestedAnswer: String(x.suggestedAnswer || '').trim().slice(0, 140),
+      quickOptions: Array.isArray(x.quickOptions)
+        ? x.quickOptions.map((o) => String(o || '').trim()).filter(Boolean).slice(0, 5)
+        : ['Ja', 'Nej'],
+      jobSpecific: !!x.jobSpecific,
+      source: 'ad-scan'
+    }));
+
+  return { questions, model };
 }
 
 export function normalizeAiFormAnswers(rawAnswers, questions = []) {
