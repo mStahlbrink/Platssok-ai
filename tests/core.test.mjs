@@ -33,7 +33,7 @@ import {
   detectBrowserEngine,
   detectPendingAssessment
 } from '../src/main/auto-apply-bot.js';
-import { DesktopStorage, buildActivityReportCsv } from '../src/main/storage.js';
+import { DesktopStorage, buildActivityReportCsv, keywordMatchesText } from '../src/main/storage.js';
 import { compareSemver } from '../src/main/semver.js';
 import {
   IssueReporter,
@@ -1615,5 +1615,53 @@ test('v4.8 read-only live ATS form crawler extracts screening questions & option
     assert.ok(shiftQ.options.includes('Dagtid') && shiftQ.options.includes('Flexibel'), 'Should capture real select options');
   } finally {
     server.close();
+  }
+});
+
+test('Multi-CV word-boundary matching & junior tech CV-filter allow IT-security roles without false retail matches', () => {
+  // Word-boundary safety: short acronym "it" must match IT roles, never "servitör", "meriterande", "butik", "kvalitet"
+  assert.equal(keywordMatchesText('it', 'IT-supporttekniker / Servicedesk'), true);
+  assert.equal(keywordMatchesText('it', 'Data/IT'), true);
+  assert.equal(keywordMatchesText('it', 'Servitör med hög kvalitet och meriterande butiksvana'), false);
+  assert.equal(keywordMatchesText('soc', 'Junior SOC Analyst'), true);
+  assert.equal(keywordMatchesText('soc', 'Socialsekreterare'), false);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'platssok-multicv-'));
+  try {
+    const store = new DesktopStorage(tmpDir);
+    store.saveProfile({
+      name: 'Anna Lindqvist',
+      email: 'anna@example.com',
+      license: 'Inget körkort',
+      cvSummary: 'Service och kassa i butik.',
+      letter: 'Hej! Servicebrev.'
+    });
+    const saved = store.saveCvProfile({
+      id: 'tech_sec',
+      name: 'IT-Säkerhet & Tech',
+      keywords: ['it-säkerhet', 'soc', 'blue team', 'it-support', 'servicedesk', 'supporttekniker', 'data/it', 'it'],
+      cvSummary: 'Junior IT-säkerhet med BTL1, Splunk, Wireshark, Linux.',
+      letter: 'Hej! IT-brev.'
+    });
+    const fakeTechPdf = path.join(tmpDir, 'tech-cv.pdf');
+    fs.writeFileSync(fakeTechPdf, createFormattedPdfBuffer('Tech CV'));
+    store.uploadCvPdfForProfile(saved.savedId, fakeTechPdf, 'Tech_CV.pdf');
+
+    const profile = store.loadProfile();
+
+    const socJob = { headline: 'Junior SOC Analyst', occupation_field: { label: 'Data/IT' }, description: { text: 'SIEM och logganalys.' } };
+    const supportJob = { headline: 'IT-supporttekniker', occupation_field: { label: 'Data/IT' }, description: { text: 'Servicedesk och Windows.' } };
+    const seniorSecJob = { headline: 'Senior Security Architect / CISO', occupation_field: { label: 'Data/IT' }, description: { text: '10 års erfarenhet.' } };
+    const waiterJob = { headline: 'Servitör till hotell', occupation_field: { label: 'Hotell, restaurang' }, description: { text: 'Meriterande med kvalitet och service.' } };
+
+    assert.equal(store.resolveCvProfileForJob(profile, socJob).cvFileName, 'Tech_CV.pdf');
+    assert.equal(store.resolveCvProfileForJob(profile, supportJob).cvFileName, 'Tech_CV.pdf');
+    assert.equal(store.resolveCvProfileForJob(profile, waiterJob).id, 'default', 'Waiter ad must stay on Standard-CV');
+
+    assert.equal(isJobRealisticForProfile(socJob, profile, {}), true, 'Junior SOC role must pass CV realism filter');
+    assert.equal(isJobRealisticForProfile(supportJob, profile, {}), true, 'IT-supporttekniker must pass when tech CV profile exists');
+    assert.equal(isJobRealisticForProfile(seniorSecJob, profile, {}), false, 'Senior Security Architect / CISO must remain blocked');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

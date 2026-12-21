@@ -207,6 +207,20 @@ export function buildActivityReportCsv(appliedJobs = [], { month = '' } = {}) {
   return '\uFEFF' + lines.join('\r\n') + '\r\n';
 }
 
+export function keywordMatchesText(keyword, text) {
+  const kw = String(keyword || '').trim().toLowerCase();
+  const hay = String(text || '').toLowerCase();
+  if (kw.length < 2 || !hay) return false;
+  // Use Unicode/Swedish-aware word boundaries for short acronyms (e.g., "it", "soc", "siem", "tech")
+  // so "it" never falsely matches "servitör", "meriterande", "butik", or "kvalitet".
+  if (kw.length <= 4 || /^[a-z0-9]+$/i.test(kw)) {
+    const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const rx = new RegExp(`(?<![a-zåäö0-9])${escaped}(?![a-zåäö0-9])`, 'i');
+    return rx.test(hay);
+  }
+  return hay.includes(kw);
+}
+
 export class DesktopStorage {
   constructor(baseDir, { safeStorage = null } = {}) {
     this.baseDir = baseDir;
@@ -733,14 +747,23 @@ export class DesktopStorage {
       if (explicit) return { ...explicit, matchMode: 'manual' };
     }
     if (job) {
-      const haystack = `${job.headline || ''} ${job.occupation?.label || ''} ${(job.description?.text || '').slice(0, 400)}`.toLowerCase();
+      const titleHay = `${job.headline || ''} ${job.occupation?.label || ''} ${job.occupation_field?.label || ''}`;
+      const descHay = String(job.description?.text || job.description?.text_formatted || '').slice(0, 1200);
       let best = null;
-      let bestHits = 0;
+      let bestScore = 0;
       for (const p of profiles) {
         if (p.isPrimary || !p.keywords?.length) continue;
-        const hits = p.keywords.filter((kw) => kw.length >= 2 && haystack.includes(kw.toLowerCase())).length;
-        if (hits > bestHits) {
-          bestHits = hits;
+        let titleHits = 0;
+        let descHits = 0;
+        for (const kw of p.keywords) {
+          if (keywordMatchesText(kw, titleHay)) titleHits++;
+          else if (keywordMatchesText(kw, descHay)) descHits++;
+        }
+        // Require either a strong title/occupation/field match OR 2+ distinct body matches
+        // so unrelated retail ads mentioning "IT-vana" don't falsely trigger a tech CV.
+        const score = titleHits > 0 ? titleHits * 3 + descHits : descHits >= 2 ? descHits : 0;
+        if (score > bestScore) {
+          bestScore = score;
           best = p;
         }
       }

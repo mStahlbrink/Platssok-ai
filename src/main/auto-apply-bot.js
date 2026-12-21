@@ -2396,6 +2396,9 @@ export class AutoApplyEngine {
         pushStep(
           `Startade ${engineName} (${isHandover ? 'interaktivt fönster — ingen tidsgräns' : runHeadless ? 'bakgrund' : 'synligt fönster'})`
         );
+        if (payload.cvProfileLabel && payload.cvFileName) {
+          pushStep(`CV-profil: ${payload.cvProfileLabel} (${payload.cvFileName})`);
+        }
 
         const ctxOpts = { locale: 'sv-SE', viewport: { width: 1280, height: 860 } };
         if (this.sessionFile && fs.existsSync(this.sessionFile)) {

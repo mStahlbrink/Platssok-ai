@@ -529,6 +529,22 @@ export async function generateInterviewPrepWithAI(appliedItem, profile = {}) {
   return { prepText: text.trim(), model };
 }
 
+function buildCombinedCvContext(profile, primaryCap = 1000) {
+  const parts = [];
+  const mainCv = String(profile?.cvSummary || profile?.letter || '').trim().slice(0, primaryCap);
+  if (mainCv) parts.push(`Huvud-CV:\n${mainCv}`);
+  const extras = Array.isArray(profile?.cvProfiles) ? profile.cvProfiles : [];
+  for (const cp of extras.slice(0, 3)) {
+    if (!cp || !cp.name) continue;
+    const kw = Array.isArray(cp.keywords) ? cp.keywords.slice(0, 10).join(', ') : String(cp.keywords || '');
+    const text = String(cp.cvSummary || '').trim().slice(0, 800);
+    if (text) {
+      parts.push(`Extra CV-profil "${cp.name}" (används automatiskt för roller inom: ${kw || cp.name}):\n${text}`);
+    }
+  }
+  return parts.join('\n\n');
+}
+
 export async function rankJobsWithAI(jobs, profile) {
   const compactAds = jobs.slice(0, 25).map((j) => ({
     id: j.id,
@@ -538,9 +554,9 @@ export async function rankJobsWithAI(jobs, profile) {
     snippet: (j.description?.text || j.description?.text_formatted || '').slice(0, 320)
   }));
 
-  const cvSummary = (profile.cvSummary || profile.letter || '').slice(0, 1000);
+  const cvSummary = buildCombinedCvContext(profile, 1000);
   const prompt = [
-    'Du är en svensk karriärcoach. Välj ut de 8 BÄSTA jobben för sökanden baserat på CV och profil.',
+    'Du är en svensk karriärcoach. Välj ut de 8 BÄSTA jobben för sökanden baserat på alla tillgängliga CV-profiler ovan.',
     `Sökande: ${profile.name || ''}, ${profile.age || ''} år, ${profile.city || ''}, Körkort: ${profile.license || ''}, Erfarenhet sälj/service: ${profile.salesServiceExp || ''}.`,
     `CV-sammanfattning:\n${cvSummary}`,
     `Annonser (JSON):\n${JSON.stringify(compactAds)}`,
@@ -600,9 +616,9 @@ export async function scoreBatchJobsWithAI(jobs, profile) {
     snippet: (j.description?.text || j.description?.text_formatted || '').slice(0, 280)
   }));
 
-  const cvSummary = (profile.cvSummary || profile.letter || '').slice(0, 1000);
+  const cvSummary = buildCombinedCvContext(profile, 950);
   const prompt = [
-    'Du är en realistisk svensk jobbmatchare. Bedöm hur väl varje jobb passar sökanden på en skala 0–100.',
+    'Du är en realistisk svensk jobbmatchare. Bedöm hur väl varje jobb passar sökanden på en skala 0–100 (räkna med både huvud-CV och eventuella extra CV-profiler nedan).',
     `Sökande: ${profile.age || ''} år, Bostadsort: ${profile.city || ''}, Körkort: ${profile.license || 'Inget körkort'}, Truckkort: ${profile.forklift || 'Inget truckkort'}, Sälj/service: ${profile.salesServiceExp || ''}, Dagligvaruhandel: ${profile.groceryExp || ''}, Start: ${profile.startDate || 'Omgående'}.`,
     `CV:\n${cvSummary}`,
     '',

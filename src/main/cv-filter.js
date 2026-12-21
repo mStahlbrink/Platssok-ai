@@ -87,6 +87,31 @@ export function isJobRealisticForProfile(job, profile = {}, settings = {}) {
     return true;
   }
 
+  // If the candidate has a secondary CV profile (e.g., IT-Security / Tech) whose keywords match
+  // the job title/occupation, allow entry/junior tech & security titles through while still
+  // blocking clearly senior/manager/architect/licensed roles.
+  const seniorGuardRx =
+    /\b(senior|lead|head of|principal|staff|architect|arkitekt|manager|director|vd|ciso|cto|cio|chef|[a-zåäö]+chef|läkare|sjukskötersk|jurist|advokat|phd|professor)\b/i;
+  if (Array.isArray(profile?.cvProfiles) && profile.cvProfiles.length && !seniorGuardRx.test(combinedTitle)) {
+    const fieldLabel = String(job.occupation_field?.label || '').toLowerCase();
+    const titleAndField = `${combinedTitle} ${fieldLabel}`;
+    const matchedProfile = profile.cvProfiles.some((cp) => {
+      const kws = Array.isArray(cp?.keywords) ? cp.keywords : parseKeywordList(cp?.keywords);
+      return kws.some((kw) => {
+        const clean = String(kw || '').trim().toLowerCase();
+        if (clean.length < 2) return false;
+        if (clean.length <= 4 || /^[a-z0-9]+$/i.test(clean)) {
+          const esc = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          return new RegExp(`(?<![a-zåäö0-9])${esc}(?![a-zåäö0-9])`, 'i').test(titleAndField);
+        }
+        return titleAndField.includes(clean);
+      });
+    });
+    if (matchedProfile && !STRICT_DEGREE_OR_EXPERIENCE.test(desc)) {
+      return true;
+    }
+  }
+
   for (const rx of BLOCKED_TITLE_PATTERNS) {
     if (rx.test(combinedTitle)) return false;
   }

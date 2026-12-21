@@ -1120,6 +1120,7 @@ function registerIpcHandlers() {
       coverLetter: finalLetter,
       cvPdfPath: resolvedCv.cvFilePath,
       cvFileName: resolvedCv.cvFileName,
+      cvProfileLabel: resolvedCv.matchMode === 'auto' ? `${resolvedCv.name} (auto-matchad)` : resolvedCv.name,
       letterPdfBase64,
       autoSubmit: isHandover ? false : !!settings.autoSubmit,
       handover: isHandover,
@@ -1160,7 +1161,11 @@ function registerIpcHandlers() {
             employer: job?.employer?.name || '',
             jobCity: job?.workplace_address?.municipality || job?.workplace_address?.region || ''
           },
-          profile
+          {
+            ...profile,
+            cvSummary: resolvedCv.cvSummary || profile.cvSummary,
+            letter: resolvedCv.letter || profile.letter
+          }
         )
     };
 
