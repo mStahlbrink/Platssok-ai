@@ -23,6 +23,10 @@
           <span id="titlebar-update-label">Uppdatera nu</span>
         </button>
         <span class="kbd-hint" title="Fokusera jobbsök">Ctrl+K</span>
+        <button type="button" id="open-external-job-btn" class="btn btn-secondary btn-xs" title="Klistra in valfri jobblänk från LinkedIn, Indeed eller företagssida">
+          <span data-icon="link"></span>
+          Klistra in jobblänk
+        </button>
         <button type="button" id="open-test-modal-btn" class="btn btn-accent-soft btn-xs">
           <span data-icon="flask"></span>
           Testa ansökan
@@ -185,6 +189,10 @@
                 <div id="active-chips" class="chips-row"></div>
               </div>
               <div class="row" style="gap: 6px;">
+                <button type="button" id="search-only-saved-btn" class="btn btn-secondary btn-xs" title="Visa dina sparade favoritjobb">
+                  <span data-icon="star" data-size="13"></span>
+                  Sparade (<span id="saved-jobs-count">0</span>)
+                </button>
                 <button type="button" id="save-preset-toggle-btn" class="btn btn-accent-soft btn-xs">
                   <span data-icon="bookmark" data-size="13"></span>
                   Spara sökning
@@ -449,6 +457,7 @@
           <div class="view-scroll">
             <div class="stack" style="max-width: 1120px; margin: 0 auto;">
               <div id="applied-stats" class="grid-4"></div>
+              <div id="applied-analytics-card" class="analytics-card hidden"></div>
 
               <div class="card stack" style="padding: 12px 16px; gap: 10px;">
                 <div class="row-between">
@@ -978,7 +987,7 @@
                 <div class="card stack">
                   <div class="card-header" style="margin-bottom: 0;">
                     <div>
-                      <h2 class="card-title">Inbyggd Auto-Apply Motor v4.11</h2>
+                      <h2 class="card-title">Inbyggd Auto-Apply Motor v4.12</h2>
                       <p class="card-subtitle">Stöder moderna ARIA/React-rullgardinsmenyer, flerstegsformulär (Varbi/ReachMee/Workday/Jobylon), Teamtailor, Hybrid Gemini och interaktiv handover.</p>
                     </div>
                     <span id="engine-settings-badge" class="badge badge-neutral">Kontrollerar...</span>
@@ -1140,6 +1149,13 @@
               Skräddarsy igen med Gemini
             </button>
           </div>
+          <div class="tweak-bar">
+            <button type="button" id="ai-tweak-shorter" data-letter-tweak="shorter" class="quick-chip-btn" title="Skriv om brevet kortare (ca 140 ord)">Kortare (~150 ord)</button>
+            <button type="button" id="ai-tweak-technical" data-letter-tweak="technical" class="quick-chip-btn" title="Lyft fram tekniska färdigheter, verktyg och certifieringar">Mer teknisk / IT</button>
+            <button type="button" id="ai-tweak-warmer" data-letter-tweak="warmer" class="quick-chip-btn" title="Gör tonen extra varm och serviceinriktad">Varmare ton</button>
+            <button type="button" id="ai-tweak-english" data-letter-tweak="english" class="quick-chip-btn" title="Skriv brevet på naturlig engelska">På engelska</button>
+            <input type="text" id="ai-custom-angle" class="input" style="flex: 1; min-width: 190px; padding: 4.5px 9px; font-size: 12px;" placeholder="Extra vinkel (t.ex. Nämn att jag bor 15 min bort)...">
+          </div>
           <textarea id="ai-letter" rows="12" class="textarea"></textarea>
         </div>
       </div>
@@ -1189,6 +1205,67 @@
             Skicka med Auto-bot
           </button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: EXTERNAL JOB URL ==================== -->
+  <div id="external-job-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h3 class="card-title">Ansök på extern jobblänk (LinkedIn, Indeed, Företagssida)</h3>
+          <p class="card-subtitle">Klistra in en jobblänk utanför Arbetsförmedlingen — appen väljer rätt CV-profil automatiskt, skräddarsyr brev och loggar i Sökta jobb.</p>
+        </div>
+        <button type="button" id="ext-modal-close" class="icon-btn" aria-label="Stäng">
+          <span data-icon="x"></span>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="row" style="align-items: flex-end;">
+          <div style="flex: 1; min-width: 240px;">
+            <label for="ext-job-url" class="field-label">Jobblänk (URL)</label>
+            <input type="url" id="ext-job-url" class="input" placeholder="https://jobs.company.se/jobs/junior-soc-analyst">
+          </div>
+          <button type="button" id="ext-fetch-btn" class="btn btn-primary">
+            <span data-icon="search"></span>
+            Hämta annons
+          </button>
+        </div>
+        <div id="ext-status" class="hidden"></div>
+        <div id="ext-cv-preview" class="hidden"></div>
+        <div class="grid-2">
+          <div>
+            <label for="ext-title" class="field-label">Jobbtitel</label>
+            <input type="text" id="ext-title" class="input" placeholder="T.ex. Junior SOC Analyst / IT-support">
+          </div>
+          <div>
+            <label for="ext-employer" class="field-label">Arbetsgivare</label>
+            <input type="text" id="ext-employer" class="input" placeholder="T.ex. Sectra AB">
+          </div>
+          <div>
+            <label for="ext-city" class="field-label">Ort (valfritt)</label>
+            <input type="text" id="ext-city" class="input" placeholder="T.ex. Linköping / Distans">
+          </div>
+          <div>
+            <label for="ext-email" class="field-label">Kontakt- / ansökningsmejl (valfritt)</label>
+            <input type="email" id="ext-email" class="input" placeholder="Om ansökan sker via e-post">
+          </div>
+        </div>
+        <div>
+          <label for="ext-desc" class="field-label">Annonstext (hämtas automatiskt eller klistra in här)</label>
+          <textarea id="ext-desc" rows="7" class="textarea" placeholder="Klistra in annonstexten här om sidan kräver inloggning (t.ex. LinkedIn)..."></textarea>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="ext-save-bookmark-btn" class="btn btn-secondary btn-sm">
+          <span data-icon="star"></span>
+          Spara i Sparade jobb
+        </button>
+        <button type="button" id="ext-open-apply-btn" class="btn btn-success btn-sm">
+          <span data-icon="sparkles"></span>
+          Öppna i Ansök med AI
+        </button>
       </div>
     </div>
   </div>

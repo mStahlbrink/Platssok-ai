@@ -107,6 +107,7 @@ export const DEFAULT_SETTINGS = {
   homeCoords: null, // { query, lat, lon, label }
   hiddenJobIds: [],
   blockedEmployers: [],
+  savedJobs: [],
   customExcludeKeywords: [],
   customIncludeKeywords: [],
   savedSearches: [],
@@ -335,6 +336,7 @@ export class DesktopStorage {
     };
     if (!Array.isArray(merged.hiddenJobIds)) merged.hiddenJobIds = [];
     if (!Array.isArray(merged.blockedEmployers)) merged.blockedEmployers = [];
+    if (!Array.isArray(merged.savedJobs)) merged.savedJobs = [];
     if (!Array.isArray(merged.customExcludeKeywords)) merged.customExcludeKeywords = [];
     if (!Array.isArray(merged.customIncludeKeywords)) merged.customIncludeKeywords = [];
     if (!Array.isArray(merged.savedSearches)) merged.savedSearches = [];
@@ -342,6 +344,7 @@ export class DesktopStorage {
     if (!Array.isArray(merged.dismissedTrainingQuestions)) merged.dismissedTrainingQuestions = [];
     if (!Array.isArray(merged.trainingScannedJobIds)) merged.trainingScannedJobIds = [];
     merged.hiddenJobIds = merged.hiddenJobIds.slice(0, 1000);
+    merged.savedJobs = merged.savedJobs.slice(0, 100);
     merged.seenRadarJobIds = merged.seenRadarJobIds.slice(0, 2000);
     merged.dismissedTrainingQuestions = merged.dismissedTrainingQuestions.slice(0, 300);
     merged.trainingScannedJobIds = merged.trainingScannedJobIds.slice(0, 2500);
@@ -379,6 +382,51 @@ export class DesktopStorage {
     const s = this.loadSettings();
     return this.saveSettings({
       blockedEmployers: (s.blockedEmployers || []).filter((e) => e.toLowerCase() !== clean)
+    });
+  }
+
+  saveBookmarkJob(job) {
+    if (!job || !job.id) return this.loadSettings();
+    const s = this.loadSettings();
+    const list = Array.isArray(s.savedJobs) ? [...s.savedJobs] : [];
+    const compact = {
+      id: String(job.id),
+      headline: job.headline || 'Jobbannons',
+      employer: job.employer || { name: '' },
+      workplace_address: job.workplace_address || {},
+      description: { text: String(job.description?.text || job.description?.text_formatted || '').slice(0, 6000) },
+      publication_date: job.publication_date || null,
+      application_deadline: job.application_deadline || null,
+      employment_type: job.employment_type || null,
+      working_hours_type: job.working_hours_type || null,
+      occupation: job.occupation || null,
+      occupation_field: job.occupation_field || null,
+      remote_work: !!job.remote_work,
+      driving_license_required: !!job.driving_license_required,
+      webpage_url: job.webpage_url || '',
+      application_details: job.application_details || {},
+      application_contacts: Array.isArray(job.application_contacts) ? job.application_contacts.slice(0, 4) : [],
+      _applyMeta: job._applyMeta || null,
+      _ats: job._ats || null,
+      _commute: job._commute || null,
+      _distanceKm: typeof job._distanceKm === 'number' ? job._distanceKm : null,
+      _matchedCv: job._matchedCv || null,
+      _highlights: Array.isArray(job._highlights) ? job._highlights : [],
+      _contacts: Array.isArray(job._contacts) ? job._contacts : [],
+      _isExternal: !!job._isExternal,
+      savedAt: new Date().toISOString()
+    };
+    const idx = list.findIndex((x) => String(x.id) === compact.id);
+    if (idx >= 0) list[idx] = compact;
+    else list.unshift(compact);
+    return this.saveSettings({ savedJobs: list.slice(0, 100) });
+  }
+
+  removeBookmarkJob(jobId) {
+    const id = String(jobId || '').trim();
+    const s = this.loadSettings();
+    return this.saveSettings({
+      savedJobs: (s.savedJobs || []).filter((x) => String(x.id) !== id)
     });
   }
 
@@ -489,6 +537,7 @@ export class DesktopStorage {
       notes: storedRecord.notes !== undefined ? storedRecord.notes : existing?.notes || '',
       pendingTest: storedRecord.pendingTest !== undefined ? !!storedRecord.pendingTest : !!existing?.pendingTest,
       pendingTestUrl: storedRecord.pendingTestUrl !== undefined ? storedRecord.pendingTestUrl : existing?.pendingTestUrl || '',
+      contacts: Array.isArray(storedRecord.contacts) && storedRecord.contacts.length ? storedRecord.contacts : existing?.contacts || [],
       jobDescription: storedRecord.jobDescription || existing?.jobDescription || ''
     };
 

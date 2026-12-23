@@ -53,6 +53,10 @@ const state = {
   modalJob: null,
   modalIsTest: false,
   modalCvProfileId: '',
+  modalActiveTweak: '',
+  showSavedOnly: false,
+  editingCvProfileId: '',
+  externalJobDraft: null,
   modalReqSeq: 0,
   searchReqSeq: 0,
   engineReady: false,
@@ -161,6 +165,38 @@ function formatAtsBadge(job) {
   return `<span class="ats-badge ${cls}" title="${escapeHtml(ats.hint || ats.label)}">${escapeHtml(ats.label)}</span>`;
 }
 
+function formatMatchedCvBadge(job, { compact = true } = {}) {
+  const m = job?._matchedCv;
+  if (!m || m.id === 'default' || m.matchMode !== 'auto') return '';
+  const style = compact ? 'padding:1px 6px;font-size:10px;' : '';
+  return `<span class="badge badge-accent" style="${style}" title="Auto-vald CV-profil för detta jobb">${icon('layers', compact ? 10 : 12)} CV: ${escapeHtml(m.name)}</span>`;
+}
+
+function daysUntilDeadline(deadlineIso) {
+  if (!deadlineIso) return null;
+  const t = new Date(deadlineIso).getTime();
+  if (!Number.isFinite(t)) return null;
+  return Math.ceil((t - Date.now()) / 86400000);
+}
+
+function formatDeadlineCountdownBadge(job) {
+  const days = daysUntilDeadline(job?.application_deadline);
+  if (days === null || days < 0 || days > 3) return '';
+  const label = days === 0 ? 'Sista dag idag!' : days === 1 ? '1 dag kvar!' : `${days} dagar kvar`;
+  return `<span class="badge badge-warn" style="padding:1px 6px;font-size:10px;" title="Sista ansökningsdag ${escapeHtml(formatDateSv(job.application_deadline))}">${icon('clock', 10)} ${label}</span>`;
+}
+
+function isJobBookmarked(jobId) {
+  const list = state.settings?.savedJobs || [];
+  return list.some((x) => String(x.id) === String(jobId));
+}
+
+function updateSavedJobsCount() {
+  const count = (state.settings?.savedJobs || []).length;
+  if ($('saved-jobs-count')) $('saved-jobs-count').textContent = String(count);
+  $('search-only-saved-btn')?.classList.toggle('saved-toggle-active', !!state.showSavedOnly);
+}
+
 function setSettingsDirty(dirty) {
   state.settingsDirty = !!dirty;
   $('unsaved-dot')?.classList.toggle('hidden', !state.settingsDirty);
@@ -223,11 +259,12 @@ function renderBatchPreflightBar() {
 }
 
 function getVisibleSearchJobs() {
-  const hideApplied = Boolean($('search-hide-applied')?.checked);
+  const sourceList = state.showSavedOnly ? state.settings?.savedJobs || [] : state.jobs;
+  const hideApplied = !state.showSavedOnly && Boolean($('search-hide-applied')?.checked);
   const sortBy = $('search-sort')?.value || 'newest';
   const appliedSet = hideApplied ? new Set(state.appliedJobs.map((a) => String(a.jobId))) : null;
 
-  let list = hideApplied ? state.jobs.filter((j) => !appliedSet.has(String(j.id))) : [...state.jobs];
+  let list = hideApplied ? sourceList.filter((j) => !appliedSet.has(String(j.id))) : [...sourceList];
 
   if (sortBy === 'commute') {
     list.sort((a, b) => {
@@ -869,12 +906,14 @@ async function runJobSearch({ append = false } = {}) {
 }
 
 function renderJobList() {
+  updateSavedJobsCount();
   const listEl = $('job-list');
   if (!listEl) return;
   const visibleJobs = getVisibleSearchJobs();
   if (!visibleJobs.length) {
-    const note =
-      state.jobs.length > 0 && $('search-hide-applied')?.checked
+    const note = state.showSavedOnly
+      ? 'Inga sparade favoritjobb ännu. Klicka på stjärnan "Spara jobb" i valfri annons för att spara den hit.'
+      : state.jobs.length > 0 && $('search-hide-applied')?.checked
         ? 'Alla annonser i träfflistan är redan sökta. Stäng av "Dölj redan sökta" eller ladda fler annonser.'
         : 'Inga matchande annonser med nuvarande filter.';
     listEl.innerHTML = `<div class="empty-state"><p>${escapeHtml(note)}</p></div>`;
@@ -885,7 +924,7 @@ function renderJobList() {
 
   const cardsHtml = visibleJobs
     .map((job) => {
-      const isSelected = job.id === state.selectedJobId;
+      const isSelected = String(job.id) === String(state.selectedJobId);
       const appRec = appliedMap.get(String(job.id));
       const employer = job.employer?.name || 'Okänd arbetsgivare';
       const city = job.workplace_address?.municipality || job.workplace_address?.region || 'Sverige';
@@ -897,10 +936,14 @@ function renderJobList() {
           : '';
       const commuteBadge = formatCommuteBadge(job, { compact: true });
       const atsBadge = formatAtsBadge(job);
+      const cvBadge = formatMatchedCvBadge(job, { compact: true });
+      const urgentDeadline = formatDeadlineCountdownBadge(job);
+      const isRolling = (job._highlights || []).some((h) => h.id === 'rolling');
+      const bookmarked = isJobBookmarked(job.id);
 
       return `<div class="job-card ${isSelected ? 'selected' : ''}" data-job-id="${escapeHtml(job.id)}">
         <div class="job-card-top">
-          <h3 class="job-card-title">${escapeHtml(job.headline || 'Utan titel')}</h3>
+          <h3 class="job-card-title">${bookmarked ? `<span style="color:#f59e0b;margin-right:4px;" title="Sparat jobb">★</span>` : ''}${escapeHtml(job.headline || 'Utan titel')}</h3>
           ${
             appRec
               ? `<span class="badge ${appRec.stage === 'test_pending' || appRec.pendingTest ? 'badge-warn' : isSuccessStatus(appRec.status) ? 'badge-success' : 'badge-warn'}">${
@@ -917,7 +960,10 @@ function renderJobList() {
         <div class="job-card-meta">
           <span>${icon('mapPin', 12)} ${escapeHtml(city)}</span>
           ${commuteBadge || distBadge}
+          ${cvBadge}
           ${atsBadge}
+          ${urgentDeadline}
+          ${isRolling ? '<span class="badge badge-warn" style="padding:1px 6px;font-size:10px;">Löpande urval</span>' : ''}
           <span>${icon('calendar', 12)} ${escapeHtml(pub)}</span>
           ${isEmailOnly && !atsBadge ? `<span class="badge badge-neutral" style="padding:1px 6px;font-size:10px;">E-post</span>` : ''}
         </div>
@@ -925,7 +971,7 @@ function renderJobList() {
     })
     .join('');
 
-  const loadMoreHtml = state.hasMoreJobs
+  const loadMoreHtml = !state.showSavedOnly && state.hasMoreJobs
     ? `<div class="load-more-wrap">
         <button type="button" id="load-more-jobs-btn" class="btn btn-secondary btn-sm" style="width: 100%;">
           Ladda fler annonser (visar ${state.jobs.length} av ${state.totalAds})
@@ -946,10 +992,11 @@ function renderJobList() {
 function selectJob(jobId) {
   state.selectedJobId = jobId;
   document.querySelectorAll('.job-card').forEach((el) => {
-    el.classList.toggle('selected', el.dataset.jobId === jobId);
+    el.classList.toggle('selected', String(el.dataset.jobId) === String(jobId));
   });
 
-  const job = state.jobs.find((j) => j.id === jobId);
+  const pool = state.showSavedOnly ? state.settings?.savedJobs || [] : state.jobs;
+  const job = pool.find((j) => String(j.id) === String(jobId)) || state.jobs.find((j) => String(j.id) === String(jobId));
   const detail = $('job-detail');
   if (!job || !detail) return;
 
@@ -960,6 +1007,41 @@ function selectJob(jobId) {
   const applyMeta = job._applyMeta || { type: 'web', email: '' };
   const empType = job.employment_type?.label || '';
   const workHours = job.working_hours_type?.label || '';
+  const bookmarked = isJobBookmarked(job.id);
+  const highlights = Array.isArray(job._highlights) ? job._highlights : [];
+  const contacts = Array.isArray(job._contacts) && job._contacts.length
+    ? job._contacts
+    : Array.isArray(job.application_contacts)
+      ? job.application_contacts.filter((c) => c && (c.name || c.email || c.telephone))
+      : [];
+
+  const highlightsHtml = highlights
+    .map((h) => `<span class="badge badge-${escapeHtml(h.tone || 'neutral')}" title="${escapeHtml(h.hint || '')}">${escapeHtml(h.label)}</span>`)
+    .join('');
+
+  const contactsHtml = contacts.length
+    ? `<div class="recruiter-box">
+        <div style="font-weight:700;color:var(--text-primary);display:flex;align-items:center;gap:6px;">${icon('user', 13)} Kontaktpersoner / Rekryterare</div>
+        ${contacts
+          .map(
+            (c) => `<div class="recruiter-row">
+              <strong>${escapeHtml(c.name || c.description || 'Kontakt')}</strong>
+              ${c.description && c.name ? `<span style="color:var(--text-muted);">(${escapeHtml(c.description)})</span>` : ''}
+              ${
+                c.email
+                  ? `<button type="button" data-copy-contact="${escapeHtml(c.email)}" class="btn btn-ghost btn-xs" title="Kopiera e-post">${icon('mail', 12)} ${escapeHtml(c.email)}</button>`
+                  : ''
+              }
+              ${
+                c.telephone
+                  ? `<button type="button" data-copy-contact="${escapeHtml(c.telephone)}" class="btn btn-ghost btn-xs" title="Kopiera telefonnummer">${icon('phone', 12)} ${escapeHtml(c.telephone)}</button>`
+                  : ''
+              }
+            </div>`
+          )
+          .join('')}
+      </div>`
+    : '';
 
   detail.innerHTML = `<div class="detail-card">
     <div class="detail-header">
@@ -970,6 +1052,7 @@ function selectJob(jobId) {
           <span class="badge badge-neutral">${icon('mapPin', 12)} ${escapeHtml(city)}</span>
           ${typeof job._distanceKm === 'number' ? `<span class="badge badge-accent">${icon('navigation', 11)} ${job._distanceKm} km bort</span>` : ''}
           ${formatCommuteBadge(job, { compact: false })}
+          ${formatMatchedCvBadge(job, { compact: false })}
           <span id="detail-resrobot-pill"></span>
           ${
             state.profile?.trafiklabApiKey && Array.isArray(job.workplace_address?.coordinates)
@@ -985,6 +1068,7 @@ function selectJob(jobId) {
               ? `<span class="badge badge-accent">${icon('mail', 12)} E-postansökan: ${escapeHtml(applyMeta.email)}</span>`
               : `<span class="badge ${job._ats?.compat === 'handover' ? 'badge-warn' : 'badge-success'}" title="${escapeHtml(job._ats?.hint || '')}">${icon('globe', 12)} ${escapeHtml(job._ats?.label || 'Webbformulär')}</span>`
           }
+          ${highlightsHtml}
         </div>
       </div>
       <div class="stack" style="gap: 8px; align-items: flex-end;">
@@ -1019,6 +1103,14 @@ function selectJob(jobId) {
           </button>
         </div>
         <div class="row" style="gap: 6px;">
+          <button type="button" id="detail-bookmark-btn" class="btn ${bookmarked ? 'btn-warn' : 'btn-secondary'} btn-xs" title="${bookmarked ? 'Ta bort från Sparade jobb' : 'Spara annonsen i din favoritlista'}">
+            ${icon('star', 13)}
+            ${bookmarked ? 'Sparad ★' : 'Spara jobb'}
+          </button>
+          <button type="button" id="detail-gap-btn" class="btn btn-accent-soft btn-xs" title="Analysera styrkor, saknade krav och bästa vinkeln mot ditt CV med Gemini AI">
+            ${icon('target', 13)}
+            Matchningsanalys
+          </button>
           <button type="button" id="detail-hide-job-btn" class="btn btn-ghost btn-xs" title="Dölj just denna annons permanent">
             ${icon('eyeOff', 13)}
             Dölj jobb
@@ -1030,12 +1122,71 @@ function selectJob(jobId) {
         </div>
       </div>
     </div>
+    <div id="detail-gap-panel" class="hidden"></div>
+    ${contactsHtml}
     <div class="detail-body">${escapeHtml(desc || 'Ingen beskrivning tillgänglig.')}</div>
   </div>`;
 
   $('detail-apply-ai-btn')?.addEventListener('click', () => openAiModal(job, false));
   $('detail-add-queue-btn')?.addEventListener('click', () => addJobToBatchQueue(job));
   $('detail-open-ext-btn')?.addEventListener('click', () => api.openExternal(applyUrl));
+  $('detail-bookmark-btn')?.addEventListener('click', async () => {
+    const res = bookmarked ? await api.removeBookmarkJob(job.id) : await api.saveBookmarkJob(job);
+    if (res?.settings) state.settings = res.settings;
+    updateSavedJobsCount();
+    renderJobList();
+    if (state.showSavedOnly && bookmarked) {
+      const rem = getVisibleSearchJobs();
+      if (rem.length) selectJob(rem[0].id);
+      else detail.innerHTML = '<div class="empty-state"><p>Borttagen från Sparade jobb.</p></div>';
+    } else {
+      selectJob(job.id);
+    }
+    showToast(bookmarked ? 'Borttagen från Sparade jobb.' : 'Sparade jobbet i din favoritlista!', 'info');
+  });
+  $('detail-gap-btn')?.addEventListener('click', async () => {
+    const btn = $('detail-gap-btn');
+    const panel = $('detail-gap-panel');
+    if (!panel) return;
+    if (btn) btn.disabled = true;
+    panel.className = 'match-analysis-card';
+    panel.innerHTML = '<div style="font-size:12.5px;color:var(--text-secondary);">Analyserar annonsen mot ditt matchande CV med Gemini AI...</div>';
+    try {
+      const a = await api.analyzeJobMatch({ job });
+      const matchPills = (a.matchingSkills || [])
+        .map((s) => `<span class="badge badge-success" style="font-size:11px;">✓ ${escapeHtml(s)}</span>`)
+        .join('');
+      const missPills = (a.missingSkills || [])
+        .map((s) => `<span class="badge badge-warn" style="font-size:11px;">! ${escapeHtml(s)}</span>`)
+        .join('');
+      const angleList = (a.angles || []).map((x) => `<li>${escapeHtml(x)}</li>`).join('');
+      panel.innerHTML = `
+        <div class="row-between">
+          <div class="row" style="gap:10px;">
+            <div class="score-ring">${a.score}%</div>
+            <div>
+              <div style="font-weight:700;font-size:13px;">CV-Matchningsanalys (${escapeHtml(a.cvProfileName || 'Standard-CV')})</div>
+              <div style="font-size:12px;color:var(--text-secondary);">${escapeHtml(a.summary || '')}</div>
+            </div>
+          </div>
+          <span class="badge badge-neutral" style="font-size:10px;">${escapeHtml(a.model || 'Gemini')}</span>
+        </div>
+        ${matchPills ? `<div class="row" style="gap:5px;"><strong style="font-size:11.5px;color:var(--success-text);">Matchar:</strong> ${matchPills}</div>` : ''}
+        ${missPills ? `<div class="row" style="gap:5px;"><strong style="font-size:11.5px;color:var(--warn-text);">Saknas / Önskas:</strong> ${missPills}</div>` : ''}
+        ${angleList ? `<div><div style="font-size:11.5px;font-weight:700;margin-bottom:3px;">Bästa vinklar att lyfta i brevet:</div><ul style="margin:0;padding-left:18px;font-size:12px;color:var(--text-secondary);line-height:1.55;">${angleList}</ul></div>` : ''}
+      `;
+    } catch (err) {
+      panel.innerHTML = `<div class="error-banner">Kunde inte analysera matchning: ${escapeHtml(err.message)}</div>`;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+  detail.querySelectorAll('[data-copy-contact]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await copyToClipboard(b.dataset.copyContact);
+      showToast(`Kopierade ${b.dataset.copyContact}!`, 'success');
+    });
+  });
   $('detail-resrobot-btn')?.addEventListener('click', async () => {
     const btn = $('detail-resrobot-btn');
     const pill = $('detail-resrobot-pill');
@@ -1134,6 +1285,7 @@ function renderRadarResults() {
             <div>
               <div class="row" style="gap: 6px; margin-bottom: 4px;">
                 ${job._isNewRadar ? '<span class="badge badge-success" style="font-size:10px;">NYTT</span>' : ''}
+                ${formatMatchedCvBadge(job, { compact: true })}
                 ${formatCommuteBadge(job, { compact: true })}
                 ${typeof job._distanceKm === 'number' ? `<span class="badge badge-accent" style="font-size:10px;">${job._distanceKm} km</span>` : ''}
                 ${job._radarSource ? `<span class="badge badge-neutral" style="font-size:10px;">${escapeHtml(job._radarSource)}</span>` : ''}
@@ -1702,6 +1854,48 @@ function renderAppliedJobs() {
     `;
   }
 
+  // Compact Analytics Breakdown (7d / 30d + breakdown per CV profile)
+  const analyticsEl = $('applied-analytics-card');
+  if (analyticsEl) {
+    if (!total) {
+      analyticsEl.classList.add('hidden');
+    } else {
+      const now = Date.now();
+      const last7 = state.appliedJobs.filter((x) => isSuccessStatus(x.status) && now - new Date(x.appliedAt || 0).getTime() <= 7 * 86400000).length;
+      const last30 = state.appliedJobs.filter((x) => isSuccessStatus(x.status) && now - new Date(x.appliedAt || 0).getTime() <= 30 * 86400000).length;
+      const byProfile = new Map();
+      for (const x of state.appliedJobs) {
+        if (!isSuccessStatus(x.status)) continue;
+        const name = x.cvProfileName || 'Standard-CV';
+        const cur = byProfile.get(name) || { sent: 0, interviews: 0 };
+        cur.sent++;
+        if (x.stage === 'interview' || x.stage === 'offer') cur.interviews++;
+        byProfile.set(name, cur);
+      }
+      const trackPills = [...byProfile.entries()]
+        .map(
+          ([name, st]) =>
+            `<span class="badge badge-neutral" style="font-size:11px;">${escapeHtml(name)}: <strong>${st.sent}</strong> skickade${st.interviews ? ` (${st.interviews} intervju)` : ''}</span>`
+        )
+        .join('');
+      const dueFollowUps = state.appliedJobs.filter((x) => {
+        if (!isSuccessStatus(x.status) || (x.stage && x.stage !== 'applied')) return false;
+        const days = Math.floor((now - new Date(x.appliedAt || 0).getTime()) / 86400000);
+        return days >= 7;
+      }).length;
+      analyticsEl.classList.remove('hidden');
+      analyticsEl.innerHTML = `
+        <div class="row" style="gap: 12px;">
+          <span style="font-weight:700;display:inline-flex;align-items:center;gap:5px;">${icon('barChart', 14)} Aktivitet:</span>
+          <span>Senaste 7 d: <strong>${last7}</strong></span>
+          <span>Senaste 30 d: <strong>${last30}</strong></span>
+          ${dueFollowUps ? `<span class="badge badge-warn" style="font-size:11px;">${dueFollowUps} redo för uppföljning (7+ d)</span>` : ''}
+        </div>
+        <div class="row" style="gap: 6px;">${trackPills}</div>
+      `;
+    }
+  }
+
   const q = String(state.appliedSearchQuery || '').trim().toLowerCase();
   let items = [...state.appliedJobs];
   if (state.appliedFilter === 'sent') items = items.filter((x) => isSuccessStatus(x.status));
@@ -1731,6 +1925,9 @@ function renderAppliedJobs() {
       const badgeCls = ok ? 'badge-success' : item.status === 'manual' ? 'badge-warn' : 'badge-danger';
       const unanswered = Array.isArray(item.unansweredQuestions) ? item.unansweredQuestions : [];
       const curStage = item.stage || (item.pendingTest ? 'test_pending' : 'applied');
+      const daysSince = Math.floor((Date.now() - new Date(item.appliedAt || 0).getTime()) / 86400000);
+      const followUpDue = ok && curStage === 'applied' && daysSince >= 7;
+      const contacts = Array.isArray(item.contacts) ? item.contacts.filter((c) => c && (c.name || c.email || c.telephone)) : [];
       const stageOptsHtml = STAGE_OPTIONS.map(
         (opt) => `<option value="${opt.value}" ${curStage === opt.value ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
       ).join('');
@@ -1742,8 +1939,20 @@ function renderAppliedJobs() {
             <div style="font-size: 12px; color: var(--text-secondary); margin-top: 2px;">
               <strong style="color: var(--accent-text);">${escapeHtml(item.employer || '')}</strong>${item.municipality ? ` • ${escapeHtml(item.municipality)}` : ''} • ${escapeHtml(formatDateSv(item.appliedAt))}${item.cvProfileName && item.cvProfileName !== 'Standard-CV' ? ` • CV: ${escapeHtml(item.cvProfileName)}` : ''}
             </div>
+            ${
+              contacts.length
+                ? `<div class="row" style="gap: 8px; margin-top: 4px; font-size: 11.5px; color: var(--text-secondary);">
+                    ${icon('user', 12)}
+                    ${contacts
+                      .slice(0, 2)
+                      .map((c) => [c.name, c.email, c.telephone].filter(Boolean).map(escapeHtml).join(' • '))
+                      .join(' | ')}
+                  </div>`
+                : ''
+            }
           </div>
           <div class="row" style="gap: 6px;">
+            ${followUpDue ? `<span class="badge badge-warn" title="Över 7 dagar sedan ansökan — ett kort uppföljningsmejl kan göra stor skillnad">Följ upp (${daysSince} d)</span>` : ''}
             <select class="stage-select stage-${escapeHtml(curStage)}" data-stage-id="${escapeHtml(item.jobId)}" title="Uppdatera status i rekryteringsprocessen">
               ${stageOptsHtml}
             </select>
@@ -1813,6 +2022,13 @@ function renderAppliedJobs() {
           <button type="button" data-prep-id="${escapeHtml(item.jobId)}" class="btn btn-accent-soft btn-xs" title="Generera skräddarsydd intervjuförberedelse med Gemini AI">
             ${icon('messageSquare', 13)} ${item.interviewPrep ? 'Visa intervjuguide' : 'Intervjuförberedelse'}
           </button>
+          ${
+            ok
+              ? `<button type="button" data-followup-id="${escapeHtml(item.jobId)}" class="btn ${followUpDue ? 'btn-warn' : 'btn-secondary'} btn-xs" title="Skapa ett kort, trevligt uppföljningsmejl med Gemini AI">
+                  ${icon('mail', 13)} Uppföljningsmejl
+                </button>`
+              : ''
+          }
           <button type="button" data-retry-bg="${escapeHtml(item.jobId)}" class="btn btn-secondary btn-xs">
             ${icon('refresh', 13)} Försök igen
           </button>
@@ -1867,6 +2083,7 @@ function renderAppliedJobs() {
 
   listEl.querySelectorAll('[data-snap-id]').forEach((b) => b.addEventListener('click', () => openSnapshotModal(b.dataset.snapId)));
   listEl.querySelectorAll('[data-prep-id]').forEach((b) => b.addEventListener('click', () => openInterviewPrepModal(b.dataset.prepId, false)));
+  listEl.querySelectorAll('[data-followup-id]').forEach((b) => b.addEventListener('click', () => openFollowUpModal(b.dataset.followupId)));
   listEl.querySelectorAll('[data-retry-bg]').forEach((b) => b.addEventListener('click', () => retryAppliedJob(b.dataset.retryBg, false, false)));
   listEl.querySelectorAll('[data-retry-vis]').forEach((b) => b.addEventListener('click', () => retryAppliedJob(b.dataset.retryVis, true, false)));
   listEl.querySelectorAll('[data-handover-id]').forEach((b) => b.addEventListener('click', () => retryAppliedJob(b.dataset.handoverId, true, true)));
@@ -1931,6 +2148,65 @@ async function openInterviewPrepModal(jobId, forceRegenerate = false) {
     $('prep-regen-btn')?.addEventListener('click', () => openInterviewPrepModal(jobId, true));
   } catch (err) {
     $('snap-body').innerHTML = `<div class="error-banner">Kunde inte skapa intervjuförberedelse: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function openFollowUpModal(jobId) {
+  const item = state.appliedJobs.find((x) => String(x.jobId) === String(jobId));
+  if (!item) return;
+
+  $('snap-title').textContent = `Uppföljningsmejl: ${item.headline || 'Ansökan'}`;
+  $('snap-sub').textContent = `${item.employer || ''} • Skickad ${formatDateSv(item.appliedAt)}`;
+  $('snap-body').innerHTML = `<div class="info-banner">Skriver ett kort och trevligt uppföljningsmejl med Gemini AI...</div>`;
+  $('snapshot-modal')?.classList.remove('hidden');
+
+  try {
+    const res = await api.generateFollowUpEmail(jobId);
+    $('snap-body').innerHTML = `
+      <div class="stack" style="gap: 10px;">
+        <div class="grid-2">
+          <div>
+            <label for="fu-to" class="field-label">Mottagare (e-post)</label>
+            <input type="email" id="fu-to" class="input" value="${escapeHtml(res.to || '')}" placeholder="rekryterare@example.se">
+          </div>
+          <div>
+            <label for="fu-subject" class="field-label">Ämnesrad</label>
+            <input type="text" id="fu-subject" class="input" value="${escapeHtml(res.subject || '')}">
+          </div>
+        </div>
+        <div>
+          <label for="fu-body" class="field-label">Meddelande (${escapeHtml(res.model || 'Gemini')})</label>
+          <textarea id="fu-body" rows="8" class="textarea">${escapeHtml(res.body || '')}</textarea>
+        </div>
+        <div class="row" style="justify-content: flex-end; gap: 8px;">
+          <button type="button" id="fu-copy-btn" class="btn btn-secondary btn-sm">${icon('copy', 14)} Kopiera text</button>
+          <button type="button" id="fu-eml-btn" class="btn btn-secondary btn-sm">${icon('mail', 14)} Öppna .eml-utkast</button>
+          <button type="button" id="fu-gmail-btn" class="btn btn-success btn-sm">${icon('external', 14)} Öppna i Gmail</button>
+        </div>
+      </div>
+    `;
+    $('fu-copy-btn')?.addEventListener('click', async () => {
+      const ok = await copyToClipboard($('fu-body')?.value || '');
+      showToast(ok ? 'Uppföljningsmejlet kopierades!' : 'Kunde inte kopiera.', ok ? 'success' : 'warn');
+    });
+    const sendFollowUp = async (mode) => {
+      const out = await api.openFollowUpEmail({
+        jobId,
+        to: $('fu-to')?.value || '',
+        subject: $('fu-subject')?.value || '',
+        body: $('fu-body')?.value || '',
+        mode
+      });
+      if (out?.appliedJobs) {
+        state.appliedJobs = out.appliedJobs;
+        renderAppliedJobs();
+      }
+      showToast(out?.ok ? `Uppföljningsmejl öppnat (${mode === 'eml' ? '.eml' : 'Gmail'})!` : out?.error || 'Fel.', out?.ok ? 'success' : 'warn');
+    };
+    $('fu-gmail-btn')?.addEventListener('click', () => sendFollowUp('gmail'));
+    $('fu-eml-btn')?.addEventListener('click', () => sendFollowUp('eml'));
+  } catch (err) {
+    $('snap-body').innerHTML = `<div class="error-banner">Kunde inte skapa uppföljningsmejl: ${escapeHtml(err.message)}</div>`;
   }
 }
 
@@ -2165,7 +2441,8 @@ function renderCvProfilesList() {
             }
             ${
               !p.isPrimary
-                ? `<button type="button" data-cvp-upload="${escapeHtml(p.id)}" class="btn btn-accent-soft btn-xs">${icon('upload', 12)} Byt PDF</button>
+                ? `<button type="button" data-cvp-edit="${escapeHtml(p.id)}" class="btn btn-secondary btn-xs">${icon('edit', 12)} ${state.editingCvProfileId === p.id ? 'Stäng' : 'Redigera'}</button>
+                   <button type="button" data-cvp-upload="${escapeHtml(p.id)}" class="btn btn-accent-soft btn-xs">${icon('upload', 12)} Byt PDF</button>
                    <button type="button" data-cvp-delete="${escapeHtml(p.id)}" class="btn btn-danger-soft btn-xs">${icon('trash', 12)}</button>`
                 : ''
             }
@@ -2176,9 +2453,83 @@ function renderCvProfilesList() {
             ? `<div style="font-size:11.5px;color:var(--text-secondary);">Auto-match nyckelord: <strong>${escapeHtml(kwStr || 'Inga (väljs manuellt)')}</strong></div>`
             : '<div style="font-size:11.5px;color:var(--text-secondary);">Huvudprofilen som redigeras ovan och används som standard.</div>'
         }
+        ${
+          !p.isPrimary && state.editingCvProfileId === p.id
+            ? `<div class="cvp-editor">
+                <div class="grid-2">
+                  <div>
+                    <label class="field-label">Profilnamn</label>
+                    <input type="text" id="cvp-edit-name-${escapeHtml(p.id)}" class="input" value="${escapeHtml(p.name)}">
+                  </div>
+                  <div>
+                    <label class="field-label">Auto-match nyckelord (kommaseparerat)</label>
+                    <input type="text" id="cvp-edit-kw-${escapeHtml(p.id)}" class="input" value="${escapeHtml(kwStr)}">
+                  </div>
+                </div>
+                <div>
+                  <div class="row-between" style="margin-bottom:4px;">
+                    <label class="field-label" style="margin:0;">CV-text för AI-matchning &amp; brev</label>
+                    <button type="button" data-cvp-extract="${escapeHtml(p.id)}" class="btn btn-accent-soft btn-xs">${icon('sparkles', 12)} Läs in text från PDF</button>
+                  </div>
+                  <textarea id="cvp-edit-cv-${escapeHtml(p.id)}" rows="5" class="textarea">${escapeHtml(p.cvSummary || '')}</textarea>
+                </div>
+                <div>
+                  <label class="field-label">Grundbrev för denna profil</label>
+                  <textarea id="cvp-edit-letter-${escapeHtml(p.id)}" rows="5" class="textarea">${escapeHtml(p.letter || '')}</textarea>
+                </div>
+                <div class="row" style="justify-content:flex-end;">
+                  <button type="button" data-cvp-save-edit="${escapeHtml(p.id)}" class="btn btn-success btn-sm">${icon('save', 13)} Spara CV-profil</button>
+                </div>
+              </div>`
+            : ''
+        }
       </div>`;
     })
     .join('');
+
+  listEl.querySelectorAll('[data-cvp-edit]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const id = b.dataset.cvpEdit;
+      state.editingCvProfileId = state.editingCvProfileId === id ? '' : id;
+      renderCvProfilesList();
+    });
+  });
+  listEl.querySelectorAll('[data-cvp-extract]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const id = b.dataset.cvpExtract;
+      b.disabled = true;
+      showToast('Läser in CV-text från profilens PDF...', 'info');
+      try {
+        const res = await api.extractCvText({ profileId: id });
+        if (res?.ok && res.text) {
+          const ta = $(`cvp-edit-cv-${id}`);
+          if (ta) ta.value = res.text;
+          showToast(`CV-text inläst (${res.source}) — klicka "Spara CV-profil"!`, 'success');
+        } else {
+          showToast(res?.error || 'Kunde inte läsa in text.', 'warn');
+        }
+      } finally {
+        b.disabled = false;
+      }
+    });
+  });
+  listEl.querySelectorAll('[data-cvp-save-edit]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const id = b.dataset.cvpSaveEdit;
+      const res = await api.saveCvProfile({
+        id,
+        name: $(`cvp-edit-name-${id}`)?.value?.trim() || 'CV-profil',
+        keywords: $(`cvp-edit-kw-${id}`)?.value || '',
+        cvSummary: $(`cvp-edit-cv-${id}`)?.value || '',
+        letter: $(`cvp-edit-letter-${id}`)?.value || ''
+      });
+      if (res?.profile) state.profile = res.profile;
+      if (res?.cvProfiles) state.cvProfiles = res.cvProfiles;
+      state.editingCvProfileId = '';
+      renderCvProfilesList();
+      showToast('CV-profil uppdaterad!', 'success');
+    });
+  });
 
   listEl.querySelectorAll('[data-cvp-activate]').forEach((b) => {
     b.addEventListener('click', async () => {
@@ -2765,6 +3116,11 @@ async function openAiModal(job, isTest = false) {
 
   if (!job) return;
 
+  // Reset cover letter quick tweaks & custom angle
+  state.modalActiveTweak = '';
+  if ($('ai-custom-angle')) $('ai-custom-angle').value = '';
+  document.querySelectorAll('[data-letter-tweak]').forEach((b) => b.classList.remove('selected'));
+
   // Populate multi-CV profile selector when user has 2+ CV profiles
   const cvpWrap = $('ai-cv-profile-wrap');
   const cvpSel = $('ai-cv-profile-select');
@@ -2878,7 +3234,10 @@ function bindEvents() {
   document.addEventListener('keydown', (e) => {
     const tag = (e.target?.tagName || '').toUpperCase();
     const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable;
-    const modalOpen = !$('ai-modal')?.classList.contains('hidden') || !$('snapshot-modal')?.classList.contains('hidden');
+    const modalOpen =
+      !$('ai-modal')?.classList.contains('hidden') ||
+      !$('snapshot-modal')?.classList.contains('hidden') ||
+      !$('external-job-modal')?.classList.contains('hidden');
 
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
@@ -2907,6 +3266,7 @@ function bindEvents() {
         $('ai-modal')?.classList.add('hidden');
       }
       $('snapshot-modal')?.classList.add('hidden');
+      $('external-job-modal')?.classList.add('hidden');
     }
   });
 
@@ -2956,7 +3316,24 @@ function bindEvents() {
     const visible = getVisibleSearchJobs();
     if (visible.length) selectJob(visible[0].id);
   });
+  $('search-only-saved-btn')?.addEventListener('click', () => {
+    state.showSavedOnly = !state.showSavedOnly;
+    updateSavedJobsCount();
+    renderJobList();
+    const visible = getVisibleSearchJobs();
+    if (visible.length) {
+      selectJob(visible[0].id);
+    } else if ($('job-detail')) {
+      $('job-detail').innerHTML = `<div class="empty-state">
+        ${icon('star', 34)}
+        <h3>${state.showSavedOnly ? 'Inga sparade jobb ännu' : 'Inga annonser'}</h3>
+        <p>${state.showSavedOnly ? 'Klicka på "Spara jobb" i en annons för att samla dina favoriter här.' : ''}</p>
+      </div>`;
+    }
+  });
   $('search-reset-btn')?.addEventListener('click', () => {
+    state.showSavedOnly = false;
+    updateSavedJobsCount();
     if ($('search-q')) $('search-q').value = '';
     state.selectedRegions = [DEFAULT_REGION_ID];
     state.selectedCategories = [];
@@ -3435,6 +3812,102 @@ function bindEvents() {
     }
   });
 
+  // External Job URL Modal (#external-job-modal)
+  const setExtStatus = (msg, type = 'info') => {
+    const el = $('ext-status');
+    if (!el) return;
+    if (!msg) return el.classList.add('hidden');
+    const map = { info: 'info-banner', success: 'success-banner', warn: 'warn-banner', error: 'error-banner' };
+    el.className = map[type] || 'info-banner';
+    el.textContent = msg;
+    el.classList.remove('hidden');
+  };
+  const showExtCvPreview = (job) => {
+    const el = $('ext-cv-preview');
+    if (!el) return;
+    const m = job?._matchedCv;
+    if (!m) return el.classList.add('hidden');
+    el.className = 'success-banner';
+    el.textContent =
+      m.matchMode === 'auto'
+        ? `Auto-matchad CV-profil: ${m.name} (väljs automatiskt vid brev & ansökan)`
+        : `Vald CV-profil: ${m.name}`;
+    el.classList.remove('hidden');
+  };
+  $('open-external-job-btn')?.addEventListener('click', () => {
+    state.externalJobDraft = null;
+    if ($('ext-job-url')) $('ext-job-url').value = '';
+    if ($('ext-title')) $('ext-title').value = '';
+    if ($('ext-employer')) $('ext-employer').value = '';
+    if ($('ext-city')) $('ext-city').value = '';
+    if ($('ext-email')) $('ext-email').value = '';
+    if ($('ext-desc')) $('ext-desc').value = '';
+    setExtStatus('');
+    $('ext-cv-preview')?.classList.add('hidden');
+    $('external-job-modal')?.classList.remove('hidden');
+    $('ext-job-url')?.focus();
+  });
+  $('ext-modal-close')?.addEventListener('click', () => $('external-job-modal')?.classList.add('hidden'));
+  $('ext-fetch-btn')?.addEventListener('click', async () => {
+    const url = $('ext-job-url')?.value?.trim() || '';
+    if (!url) return setExtStatus('Klistra in en jobblänk (https://...) först.', 'warn');
+    const btn = $('ext-fetch-btn');
+    if (btn) btn.disabled = true;
+    setExtStatus('Hämtar annonsinfo från länken...', 'info');
+    try {
+      const res = await api.fetchExternalJob(url);
+      if (res.job) {
+        state.externalJobDraft = res.job;
+        if ($('ext-title')) $('ext-title').value = res.job.headline || '';
+        if ($('ext-employer')) $('ext-employer').value = res.job.employer?.name || '';
+        if ($('ext-city')) $('ext-city').value = res.job.workplace_address?.municipality || '';
+        if ($('ext-email')) $('ext-email').value = res.job._applyMeta?.email || '';
+        if ($('ext-desc')) $('ext-desc').value = res.job.description?.text || '';
+        showExtCvPreview(res.job);
+      }
+      if (res.ok) {
+        setExtStatus('Annons hämtad! Granska fälten nedan och klicka "Öppna i Ansök med AI".', 'success');
+      } else {
+        setExtStatus(res.error || 'Kunde inte läsa hela sidan — klistra in annonstexten nedan.', 'warn');
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+  const buildExternalJobFromForm = async () => {
+    const url = $('ext-job-url')?.value?.trim() || '';
+    const headline = $('ext-title')?.value?.trim() || '';
+    const employer = $('ext-employer')?.value?.trim() || '';
+    const municipality = $('ext-city')?.value?.trim() || '';
+    const email = $('ext-email')?.value?.trim() || '';
+    const description = $('ext-desc')?.value?.trim() || '';
+    if (!url && !email) {
+      setExtStatus('Ange antingen en jobblänk (URL) eller en e-postadress.', 'warn');
+      return null;
+    }
+    if (!headline) {
+      setExtStatus('Fyll i en jobbtitel först.', 'warn');
+      return null;
+    }
+    const res = await api.buildManualExternalJob({ url, headline, employer, municipality, email, description });
+    return res?.job || null;
+  };
+  $('ext-open-apply-btn')?.addEventListener('click', async () => {
+    const job = await buildExternalJobFromForm();
+    if (!job) return;
+    $('external-job-modal')?.classList.add('hidden');
+    openAiModal(job, false);
+  });
+  $('ext-save-bookmark-btn')?.addEventListener('click', async () => {
+    const job = await buildExternalJobFromForm();
+    if (!job) return;
+    const res = await api.saveBookmarkJob(job);
+    if (res?.settings) state.settings = res.settings;
+    updateSavedJobsCount();
+    $('external-job-modal')?.classList.add('hidden');
+    showToast(`Sparade "${job.headline}" i Sparade jobb!`, 'success');
+  });
+
   // Modals
   $('open-test-modal-btn')?.addEventListener('click', () => {
     const target = state.jobs.find((j) => j.id === state.selectedJobId) || state.jobs[0];
@@ -3453,32 +3926,46 @@ function bindEvents() {
   $('snap-close')?.addEventListener('click', () => $('snapshot-modal')?.classList.add('hidden'));
 
   $('ai-letter')?.addEventListener('input', updateLetterWordCount);
-  $('ai-cv-profile-select')?.addEventListener('change', async (e) => {
-    state.modalCvProfileId = e.target.value || '';
+  const regenerateModalLetter = async (tweakOverride = null) => {
     if (!state.modalJob) return;
+    if (tweakOverride !== null) state.modalActiveTweak = tweakOverride;
+    const customAngle = $('ai-custom-angle')?.value?.trim() || '';
     const reqId = ++state.modalReqSeq;
-    setModalStatus('Skräddarsyr brev för vald CV-profil...', 'info');
-    const res = await api.tailorCoverLetter(state.modalJob, state.modalCvProfileId);
+    setModalStatus('Skräddarsyr personligt brev med Gemini AI...', 'info');
+    const res = await api.tailorCoverLetter(state.modalJob, state.modalCvProfileId, {
+      customAngle,
+      tweak: state.modalActiveTweak
+    });
     if (reqId !== state.modalReqSeq) return;
     $('ai-letter').value = res.text || $('ai-letter').value;
     updateLetterWordCount();
+    const cvNote = res.cvProfileUsed?.name ? ` • ${res.cvProfileUsed.name}` : '';
     setModalStatus(
-      res.tailored
-        ? `Brev uppdaterat för ${res.cvProfileUsed?.name || 'vald profil'} (${res.model})!`
-        : `Fel: ${res.error}`,
+      res.tailored ? `Brev uppdaterat (${res.model}${cvNote})!` : `Fel: ${res.error}`,
       res.tailored ? 'success' : 'warn'
     );
+  };
+  $('ai-cv-profile-select')?.addEventListener('change', (e) => {
+    state.modalCvProfileId = e.target.value || '';
+    regenerateModalLetter();
   });
-  $('ai-regenerate-btn')?.addEventListener('click', async () => {
-    if (!state.modalJob) return;
-    const reqId = ++state.modalReqSeq;
-    setModalStatus('Genererar nytt skräddarsytt brev med Gemini...', 'info');
-    const res = await api.tailorCoverLetter(state.modalJob, state.modalCvProfileId);
-    if (reqId !== state.modalReqSeq) return;
-    $('ai-letter').value = res.text || $('ai-letter').value;
-    updateLetterWordCount();
-    setModalStatus(res.tailored ? `Nytt brev skapat (${res.model})!` : `Fel: ${res.error}`, res.tailored ? 'success' : 'warn');
+  document.querySelectorAll('[data-letter-tweak]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tw = btn.dataset.letterTweak || '';
+      const next = state.modalActiveTweak === tw ? '' : tw;
+      document.querySelectorAll('[data-letter-tweak]').forEach((b) =>
+        b.classList.toggle('selected', b.dataset.letterTweak === next && !!next)
+      );
+      regenerateModalLetter(next);
+    });
   });
+  $('ai-custom-angle')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      regenerateModalLetter();
+    }
+  });
+  $('ai-regenerate-btn')?.addEventListener('click', () => regenerateModalLetter());
   $('ai-copy-btn')?.addEventListener('click', async () => {
     const ok = await copyToClipboard($('ai-letter')?.value || '');
     showToast(ok ? 'Personligt brev kopierat!' : 'Kunde inte kopiera.', ok ? 'success' : 'warn');
@@ -3584,6 +4071,7 @@ async function init() {
   populateStaticSelects();
   loadSettingsForm();
   updateAppliedBadge();
+  updateSavedJobsCount();
   renderOnboardingBanner();
   renderBatchPreflightBar();
   bindEvents();

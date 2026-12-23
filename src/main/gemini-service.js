@@ -370,18 +370,36 @@ export function extractRecentOpenings(appliedJobs = [], currentEmployer = '') {
     .filter(Boolean);
 }
 
-export async function generateTailoredCoverLetter(job, profile, recentAppliedJobs = [], { cvProfile = null } = {}) {
+export async function generateTailoredCoverLetter(
+  job,
+  profile,
+  recentAppliedJobs = [],
+  { cvProfile = null, customAngle = '', tweak = '' } = {}
+) {
   const desc = (job.description?.text || job.description?.text_formatted || '').slice(0, 2600);
   const qaText = (profile.customQA || []).map((x) => `- ${x.q}: ${x.a}`).join('\n');
   const recentOpenings = extractRecentOpenings(recentAppliedJobs, job.employer?.name || '');
   const activeCvSummary = String(cvProfile?.cvSummary || profile.cvSummary || '').trim().slice(0, 1800);
   const activeBaseLetter = String(cvProfile?.letter || profile.letter || '').trim();
 
+  const tweakInstructions = {
+    shorter: 'EXTRA JUSTERING: Gör brevet extra kort och kärnfullt (125–160 ord, 2–3 korta stycken).',
+    technical: 'EXTRA JUSTERING: Lyft fram tekniska färdigheter, verktyg, certifieringar och konkret problemlösning tydligt.',
+    warmer: 'EXTRA JUSTERING: Gör tonen extra varm, personlig och kund-/teamfokuserad (fortfarande utan klyschor).',
+    english: 'EXTRA JUSTERING: Skriv HELA brevet på naturlig, idiomatisk och professionell engelska.'
+  };
+  const tweakLine = tweakInstructions[String(tweak || '').toLowerCase()] || '';
+  const angleLine = String(customAngle || '').trim()
+    ? `EXTRA VINKEL FRÅN SÖKANDEN (inkludera detta naturligt i brevet): ${String(customAngle).trim().slice(0, 300)}`
+    : '';
+
   const prompt = [
     'Skriv ett personligt, trovärdigt och naturligt personligt brev för följande jobbannons.',
-    'Brevet ska låta skrivet av en vanlig, pålitlig människa på naturlig vardagssvenska — INTE som en generisk AI-mall.',
-    `Språkinstruktion: ${profile.lang || 'Svenska'}`,
+    'Brevet ska låta skrivet av en vanlig, pålitlig människa på naturlig vardagssvenska (eller engelska om instruerat) — INTE som en generisk AI-mall.',
+    `Språkinstruktion: ${tweak === 'english' ? 'Engelska' : profile.lang || 'Svenska'}`,
     `Ton: ${profile.tone || 'Professionell, varm och engagerad'}`,
+    tweakLine,
+    angleLine,
     '',
     'SÖKANDE:',
     `Namn: ${profile.name || ''}`,
@@ -409,7 +427,9 @@ export async function generateTailoredCoverLetter(job, profile, recentAppliedJob
       : '',
     '',
     'STIL- & ANTI-KLYSCHAREGLER:',
-    '- Skriv 3 korta, tydliga stycken (totalt 160–240 ord).',
+    tweak === 'shorter'
+      ? '- Skriv 2–3 korta, tydliga stycken (totalt 125–160 ord).'
+      : '- Skriv 3 korta, tydliga stycken (totalt 160–240 ord).',
     '- Knyt konkret an till arbetsuppgifterna i annonsen och relevanta delar ur sökandens CV.',
     '- ANVÄND ALDRIG utslitna floskler/AI-klyschor som: "spindeln i nätet", "brinner för", "många bollar i luften", "med stort intresse läste jag", "jag är övertygad om att", "passar som handen i handsken", "framåtlutad", "prestigelös", "min passion för", "en spännande möjlighet", "tillföra mervärde".',
     '- Hitta INTE på erfarenheter, utbildningar eller körkort som sökanden saknar.',
@@ -527,6 +547,111 @@ export async function generateInterviewPrepWithAI(appliedItem, profile = {}) {
     expectJson: false
   });
   return { prepText: text.trim(), model };
+}
+
+export async function analyzeJobMatchWithAI(job, profile = {}, { cvProfile = null } = {}) {
+  const key = cleanApiKey(profile?.apiKey);
+  if (!key) throw new Error('Ingen Gemini API-nyckel angiven.');
+
+  const cvText = String(cvProfile?.cvSummary || profile.cvSummary || '').slice(0, 1800);
+  const desc = String(job?.description?.text || job?.description?.text_formatted || '').slice(0, 2600);
+  const prompt = [
+    'Du är en ärlig svensk rekryteringsrådgivare. Analysera exakt hur väl sökandens CV matchar jobbannonsen.',
+    `Sökande: ${profile.city || ''}, Körkort: ${profile.license || 'Inget körkort'}, Truckkort: ${profile.forklift || 'Inget truckkort'}, Start: ${profile.startDate || 'Omgående'}.`,
+    `VALT CV (${cvProfile?.name || 'Standard-CV'}):\n${cvText}`,
+    '',
+    `JOBBANNONS: ${job?.headline || ''} hos ${job?.employer?.name || ''} (${job?.workplace_address?.municipality || ''})`,
+    `Körkort krävs (API): ${job?.driving_license_required ? 'Ja' : 'Ej markerat'}`,
+    `BESKRIVNING:\n${desc}`,
+    '',
+    'Returnera ENDAST JSON på formatet:',
+    '{"score":82,"summary":"Kort ärlig sammanfattning på 1–2 meningar","matchingSkills":["Styrka 1","Styrka 2"],"missingSkills":["Saknat krav/önskemål 1"],"angles":["Konkret vinkel att lyfta i brevet/intervjun 1","Konkret vinkel 2"]}'
+  ].join('\n');
+
+  const schema = {
+    type: 'OBJECT',
+    properties: {
+      score: { type: 'INTEGER' },
+      summary: { type: 'STRING' },
+      matchingSkills: { type: 'ARRAY', items: { type: 'STRING' } },
+      missingSkills: { type: 'ARRAY', items: { type: 'STRING' } },
+      angles: { type: 'ARRAY', items: { type: 'STRING' } }
+    },
+    required: ['score', 'summary', 'matchingSkills', 'missingSkills', 'angles']
+  };
+
+  let parsed = null;
+  let model = null;
+  try {
+    const res = await callGemini(prompt, { apiKey: key, expectJson: true, responseSchema: schema });
+    parsed = parseGeminiJson(res.text);
+    model = res.model;
+  } catch {
+    const res = await callGemini(prompt, { apiKey: key, expectJson: true });
+    parsed = parseGeminiJson(res.text);
+    model = res.model;
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('Kunde inte tolka matchningsanalysen från Gemini.');
+  }
+  return {
+    score: Math.max(0, Math.min(100, Math.round(Number(parsed.score) || 0))),
+    summary: String(parsed.summary || '').trim(),
+    matchingSkills: (Array.isArray(parsed.matchingSkills) ? parsed.matchingSkills : []).map(String).slice(0, 8),
+    missingSkills: (Array.isArray(parsed.missingSkills) ? parsed.missingSkills : []).map(String).slice(0, 6),
+    angles: (Array.isArray(parsed.angles) ? parsed.angles : []).map(String).slice(0, 4),
+    cvProfileName: cvProfile?.name || 'Standard-CV',
+    model
+  };
+}
+
+export async function generateFollowUpEmailWithAI(appliedItem, profile = {}) {
+  const key = cleanApiKey(profile?.apiKey);
+  if (!key) throw new Error('Ingen Gemini API-nyckel angiven.');
+
+  const primaryContact = Array.isArray(appliedItem?.contacts) && appliedItem.contacts.length ? appliedItem.contacts[0] : null;
+  const recruiterName = primaryContact?.name || '';
+  const appliedDate = appliedItem?.appliedAt ? String(appliedItem.appliedAt).slice(0, 10) : 'nyligen';
+
+  const prompt = [
+    'Skriv ett kort, artigt och naturligt svenskt uppföljningsmejl på en skickad jobbansökan (max 90–120 ord, inte påträngande, inga AI-klyschor).',
+    `Sökande: ${profile.name || ''}, Telefon: ${profile.phone || ''}, E-post: ${profile.email || ''}`,
+    `Tjänst: ${appliedItem?.headline || ''}`,
+    `Arbetsgivare: ${appliedItem?.employer || ''}`,
+    `Skickad datum: ${appliedDate}`,
+    recruiterName ? `Kontaktperson: ${recruiterName}` : '',
+    'Returnera ENDAST JSON: {"subject":"Kort tydlig ämnesrad","body":"Själva mejlet inklusive hälsningsfras och signatur"}'
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const schema = {
+    type: 'OBJECT',
+    properties: {
+      subject: { type: 'STRING' },
+      body: { type: 'STRING' }
+    },
+    required: ['subject', 'body']
+  };
+
+  let parsed = null;
+  let model = null;
+  try {
+    const res = await callGemini(prompt, { apiKey: key, expectJson: true, responseSchema: schema });
+    parsed = parseGeminiJson(res.text);
+    model = res.model;
+  } catch {
+    const res = await callGemini(prompt, { apiKey: key, expectJson: true });
+    parsed = parseGeminiJson(res.text);
+    model = res.model;
+  }
+  return {
+    subject: String(parsed?.subject || `Uppföljning: ${appliedItem?.headline || 'Min ansökan'}`).trim(),
+    body: String(parsed?.body || '').trim(),
+    to: primaryContact?.email || '',
+    contactName: recruiterName,
+    model
+  };
 }
 
 function buildCombinedCvContext(profile, primaryCap = 1000) {

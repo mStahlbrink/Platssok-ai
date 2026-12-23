@@ -16,6 +16,8 @@ import {
   generateTailoredCoverLetter,
   extractCvTextFromPdfWithAI,
   generateInterviewPrepWithAI,
+  analyzeJobMatchWithAI,
+  generateFollowUpEmailWithAI,
   rankJobsWithAI,
   scoreBatchJobsWithAI,
   scanMissingQuestionsWithAI,
@@ -23,6 +25,12 @@ import {
   getCachedModel,
   cleanApiKey
 } from './gemini-service.js';
+import {
+  fetchExternalJobFromUrl,
+  buildExternalJobObject,
+  extractJobHighlights,
+  extractRecruiterContacts
+} from './external-job-service.js';
 import {
   AutoApplyEngine,
   ENGINE_VERSION,
@@ -430,6 +438,9 @@ function registerIpcHandlers() {
         appliedAt: new Date().toISOString(),
         status: 'submitted',
         statusLabel: 'E-postutkast öppnat (.eml)',
+        cvProfileName: resolvedCv.name || 'Standard-CV',
+        contacts: extractRecruiterContacts(job),
+        jobDescription: String(job?.description?.text || job?.description?.text_formatted || '').slice(0, 2200),
         errorReason: '',
         steps: [`Skapade .eml-utkast till ${to} med bifogat CV (${cv.name})`],
         coverLetter: finalLetter
@@ -469,6 +480,8 @@ function registerIpcHandlers() {
         appliedAt: new Date().toISOString(),
         status: 'submitted',
         statusLabel: 'Gmail-utkast öppnat',
+        contacts: extractRecruiterContacts(job),
+        jobDescription: String(job?.description?.text || job?.description?.text_formatted || '').slice(0, 2200),
         errorReason: '',
         steps: [`Öppnade förifyllt Gmail-utkast till ${to}`],
         coverLetter: finalLetter
@@ -504,6 +517,75 @@ function registerIpcHandlers() {
 
   ipcMain.handle('presets:delete', (_event, presetId) => {
     return { ok: true, settings: storage.deleteSearchPreset(presetId) };
+  });
+
+  // Saved Jobs Shortlist (Bookmarks) & External Job URL Import
+  const annotateJobForProfile = (job, profile) => {
+    if (!job) return job;
+    const matched = storage.resolveCvProfileForJob(profile, job, '');
+    return {
+      ...job,
+      _matchedCv: { id: matched.id, name: matched.name, matchMode: matched.matchMode },
+      _highlights: extractJobHighlights(job),
+      _contacts: extractRecruiterContacts(job)
+    };
+  };
+
+  ipcMain.handle('bookmarks:save', (_event, job) => {
+    const profile = storage.loadProfile();
+    const enriched = annotateJobForProfile(job, profile);
+    return { ok: true, settings: storage.saveBookmarkJob(enriched) };
+  });
+
+  ipcMain.handle('bookmarks:remove', (_event, jobId) => {
+    return { ok: true, settings: storage.removeBookmarkJob(jobId) };
+  });
+
+  ipcMain.handle('external:fetch-job', async (_event, url) => {
+    const profile = storage.loadProfile();
+    const res = await fetchExternalJobFromUrl(url);
+    return {
+      ...res,
+      job: res.job ? annotateJobForProfile(res.job, profile) : null
+    };
+  });
+
+  ipcMain.handle('external:build-manual-job', (_event, fields = {}) => {
+    const profile = storage.loadProfile();
+    const job = buildExternalJobObject(fields);
+    return { ok: true, job: annotateJobForProfile(job, profile) };
+  });
+
+  ipcMain.handle('email:open-followup', async (_event, { jobId, to, subject, body, mode = 'gmail' } = {}) => {
+    const recipient = String(to || '').trim();
+    const subj = String(subject || 'Uppföljning av min ansökan').trim();
+    const text = String(body || '').trim();
+    if (mode === 'eml') {
+      const emlBuf = createApplicationEmlBuffer({ to: recipient, subject: subj, body: text });
+      const emlPath = path.join(os.tmpdir(), `Platssok_Followup_${Date.now()}.eml`);
+      fs.writeFileSync(emlPath, emlBuf);
+      const openErr = await shell.openPath(emlPath);
+      if (openErr) {
+        return { ok: false, error: `Kunde inte öppna e-postklienten (${openErr}). Använd Gmail eller kopiera texten.` };
+      }
+    } else {
+      const gmailUrl = buildGmailComposeUrl({ to: recipient, subject: subj, body: text });
+      await shell.openExternal(gmailUrl);
+    }
+    let appliedJobs = null;
+    if (jobId) {
+      const list = storage.loadAppliedJobs();
+      const existing = list.find((x) => String(x.jobId) === String(jobId));
+      const today = new Date().toISOString().slice(0, 10);
+      const noteStamp = `Uppföljningsmejl skickat ${today}`;
+      const nextNote = existing?.notes
+        ? existing.notes.includes(noteStamp)
+          ? existing.notes
+          : `${existing.notes} | ${noteStamp}`
+        : noteStamp;
+      appliedJobs = storage.updateAppliedJobMeta(jobId, { notes: nextNote });
+    }
+    return { ok: true, appliedJobs };
   });
 
   // Backup Export / Import (omits secrets by default for safety; includes uploaded CV PDF)
@@ -580,8 +662,10 @@ function registerIpcHandlers() {
       commuteOutCount = realistic.length - filtered.length;
     }
 
+    const enrichedFiltered = filtered.map((j) => annotateJobForProfile(j, profile));
+
     return {
-      jobs: filtered,
+      jobs: enrichedFiltered,
       rawCount: hits.length,
       rawFetchedCount: rawFetchedCount ?? hits.length,
       hiddenOutCount,
@@ -715,9 +799,10 @@ function registerIpcHandlers() {
     const scannedAt = new Date().toISOString();
     const updatedSettings = storage.saveSettings({ lastRadarScanAt: scannedAt });
     const newCount = annotated.filter((j) => j._isNewRadar).length;
+    const enrichedRadar = annotated.map((j) => annotateJobForProfile(j, profile));
 
     return {
-      jobs: annotated,
+      jobs: enrichedRadar,
       newCount,
       totalScanned: merged.length,
       presetCount: presets.length,
@@ -742,10 +827,16 @@ function registerIpcHandlers() {
   ipcMain.handle('gemini:tailor-letter', async (_event, payload) => {
     const job = payload && payload.job ? payload.job : payload;
     const cvProfileId = payload && payload.cvProfileId ? payload.cvProfileId : '';
+    const customAngle = payload && payload.customAngle ? payload.customAngle : '';
+    const tweak = payload && payload.tweak ? payload.tweak : '';
     const profile = storage.loadProfile();
     const recentApplied = storage.loadAppliedJobs();
     const cvProfile = storage.resolveCvProfileForJob(profile, job, cvProfileId);
-    const out = await generateTailoredCoverLetter(job, profile, recentApplied, { cvProfile });
+    const out = await generateTailoredCoverLetter(job, profile, recentApplied, {
+      cvProfile,
+      customAngle,
+      tweak
+    });
     return {
       ...out,
       cvProfileUsed: {
@@ -754,6 +845,19 @@ function registerIpcHandlers() {
         matchMode: cvProfile.matchMode
       }
     };
+  });
+
+  ipcMain.handle('gemini:analyze-match', async (_event, { job, cvProfileId = '' } = {}) => {
+    const profile = storage.loadProfile();
+    const cvProfile = storage.resolveCvProfileForJob(profile, job, cvProfileId);
+    return analyzeJobMatchWithAI(job, profile, { cvProfile });
+  });
+
+  ipcMain.handle('gemini:followup-email', async (_event, jobId) => {
+    const profile = storage.loadProfile();
+    const item = storage.loadAppliedJobs().find((x) => String(x.jobId) === String(jobId));
+    if (!item) throw new Error('Hittade inte ansökan i historiken.');
+    return generateFollowUpEmailWithAI(item, profile);
   });
 
   ipcMain.handle('gemini:interview-prep', async (_event, { jobId, forceRegenerate = false } = {}) => {
@@ -1237,6 +1341,7 @@ function registerIpcHandlers() {
       pendingTest: !!result.pendingTest,
       pendingTestUrl: result.pendingTestUrl || '',
       cvProfileName: resolvedCv.name || 'Standard-CV',
+      contacts: extractRecruiterContacts(job),
       jobDescription: jobDescSnippet,
       errorReason: ok || result.handoverCompleted ? '' : result.error || 'Boten kunde inte slutföra ansökan.',
       steps: result.steps || [],

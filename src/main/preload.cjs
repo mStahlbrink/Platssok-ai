@@ -30,15 +30,20 @@ contextBridge.exposeInMainWorld('platssokAPI', {
   deleteCvProfile: (profileId) => ipcRenderer.invoke('cv:profiles-delete', profileId),
   setActiveCvProfile: (profileId) => ipcRenderer.invoke('cv:profiles-set-active', profileId),
 
-  // Email-only Job Application Helpers
+  // Email-only Job Application & Follow-Up Helpers
   openEmailDraft: (args) => ipcRenderer.invoke('email:open-draft', args),
   openGmailDraft: (args) => ipcRenderer.invoke('email:open-gmail', args),
+  openFollowUpEmail: (args) => ipcRenderer.invoke('email:open-followup', args),
 
-  // Blacklist, Hidden Jobs & Saved Search Presets
+  // Blacklist, Hidden Jobs, Saved Shortlist, External URL Import & Search Presets
   hideJob: (jobId) => ipcRenderer.invoke('jobs:hide', jobId),
   unhideJob: (jobId) => ipcRenderer.invoke('jobs:unhide', jobId),
   blockEmployer: (name) => ipcRenderer.invoke('jobs:block-employer', name),
   unblockEmployer: (name) => ipcRenderer.invoke('jobs:unblock-employer', name),
+  saveBookmarkJob: (job) => ipcRenderer.invoke('bookmarks:save', job),
+  removeBookmarkJob: (jobId) => ipcRenderer.invoke('bookmarks:remove', jobId),
+  fetchExternalJob: (url) => ipcRenderer.invoke('external:fetch-job', url),
+  buildManualExternalJob: (fields) => ipcRenderer.invoke('external:build-manual-job', fields),
   saveSearchPreset: (preset) => ipcRenderer.invoke('presets:save', preset),
   deleteSearchPreset: (presetId) => ipcRenderer.invoke('presets:delete', presetId),
 
@@ -55,7 +60,10 @@ contextBridge.exposeInMainWorld('platssokAPI', {
 
   // Gemini AI & AI-Träning 2.0
   testGeminiKey: (apiKey) => ipcRenderer.invoke('gemini:test', apiKey),
-  tailorCoverLetter: (job, cvProfileId = '') => ipcRenderer.invoke('gemini:tailor-letter', { job, cvProfileId }),
+  tailorCoverLetter: (job, cvProfileId = '', opts = {}) =>
+    ipcRenderer.invoke('gemini:tailor-letter', { job, cvProfileId, customAngle: opts.customAngle || '', tweak: opts.tweak || '' }),
+  analyzeJobMatch: (args) => ipcRenderer.invoke('gemini:analyze-match', args),
+  generateFollowUpEmail: (jobId) => ipcRenderer.invoke('gemini:followup-email', jobId),
   generateInterviewPrep: (args) => ipcRenderer.invoke('gemini:interview-prep', args),
   runJobAgent: (opts) => ipcRenderer.invoke('gemini:rank-jobs', opts),
   scanTrainingQuestions: (opts) => ipcRenderer.invoke('gemini:scan-training', opts),

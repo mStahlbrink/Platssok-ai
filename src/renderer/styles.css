@@ -1591,6 +1591,73 @@ body {
   outline: none;
 }
 
+/* ==================== v4.9 ENHANCEMENTS ==================== */
+.match-analysis-card {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-accent);
+  border-radius: 12px;
+  padding: 13px 15px;
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.recruiter-box {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 10px 13px;
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.recruiter-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.analytics-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 12px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+}
+
+.cvp-editor {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tweak-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.saved-toggle-active {
+  background: var(--warn-soft) !important;
+  color: var(--warn-text) !important;
+  border-color: rgba(245, 158, 11, 0.45) !important;
+}
+
 .toast {
   padding: 10px 14px;
   border-radius: 11px;

@@ -45,6 +45,12 @@ import {
   harvestUnansweredFromHistory,
   detectCustomQAConflicts
 } from '../src/main/training-service.js';
+import {
+  parseExternalJobHtml,
+  fetchExternalJobFromUrl,
+  extractJobHighlights,
+  extractRecruiterContacts
+} from '../src/main/external-job-service.js';
 
 test('PDF generator preserves Swedish åäöÅÄÖ via WinAnsiEncoding and wraps long paragraphs across pages', () => {
   const longPara =
@@ -1663,5 +1669,109 @@ test('Multi-CV word-boundary matching & junior tech CV-filter allow IT-security 
     assert.equal(isJobRealisticForProfile(seniorSecJob, profile, {}), false, 'Senior Security Architect / CISO must remain blocked');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v4.9 external job URL parser (JSON-LD & HTML), job highlights, recruiter contacts & saved shortlist work cleanly', async () => {
+  const ldHtml = `<!DOCTYPE html><html><head>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "JobPosting",
+        "title": "Junior SOC Analyst",
+        "hiringOrganization": { "name": "Nordic Cyber AB" },
+        "jobLocation": { "address": { "addressLocality": "Linköping" } },
+        "jobLocationType": "TELECOMMUTE",
+        "validThrough": "2026-12-31",
+        "description": "<p>We are looking for a Junior SOC Analyst. Urval sker löpande. Säkerhetsprövning krävs för tjänsten.</p>"
+      }
+    </script>
+  </head><body><h1>Junior SOC Analyst</h1></body></html>`;
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(ldHtml);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+
+  try {
+    const fetched = await fetchExternalJobFromUrl(`http://127.0.0.1:${port}/jobs/soc`);
+    assert.equal(fetched.ok, true, `Expected clean fetch, got error: ${fetched.error}`);
+    assert.equal(fetched.job.headline, 'Junior SOC Analyst');
+    assert.equal(fetched.job.employer.name, 'Nordic Cyber AB');
+    assert.equal(fetched.job.workplace_address.municipality, 'Linköping');
+    assert.equal(fetched.job.remote_work, true);
+    assert.equal(fetched.job._isExternal, true);
+
+    const flags = extractJobHighlights(fetched.job).map((f) => f.id);
+    assert.ok(flags.includes('rolling'), 'Should detect Urval sker löpande');
+    assert.ok(flags.includes('clearance'), 'Should detect Säkerhetsprövning');
+    assert.ok(flags.includes('remote'), 'Should detect remote/hybrid');
+
+    const fallbackParsed = parseExternalJobHtml(
+      '<html><head><title>IT-Support</title><meta property="og:site_name" content="Example Tech"></head><body><main><p>Helpdesk med Windows och Linux i högt tempo. Skiftarbete förekommer.</p></main></body></html>',
+      'https://jobs.example.com/it-support'
+    );
+    assert.equal(fallbackParsed.headline, 'IT-Support');
+    assert.equal(fallbackParsed.employer.name, 'Example Tech');
+
+    const contacts = extractRecruiterContacts({
+      application_contacts: [
+        { name: 'Sara Ek', description: 'Rekryterare', email: 'sara@example.com', telephone: '070-123 45 67' },
+        { name: 'Sara Ek', description: 'Rekryterare', email: 'sara@example.com', telephone: '070-123 45 67' }
+      ],
+      application_details: { email: 'jobs@example.com' }
+    });
+    assert.equal(contacts.length, 2, 'Should deduplicate contacts and append fallback email');
+    assert.equal(contacts[0].name, 'Sara Ek');
+
+    // Bookmarks & CV-profile edit preserving PDF path
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'platssok-v49-'));
+    try {
+      const store = new DesktopStorage(tmpDir);
+      store.saveBookmarkJob(fetched.job);
+      assert.equal(store.loadSettings().savedJobs.length, 1);
+      store.removeBookmarkJob(fetched.job.id);
+      assert.equal(store.loadSettings().savedJobs.length, 0);
+
+      const created = store.saveCvProfile({
+        id: 'sec1',
+        name: 'IT-Säkerhet',
+        keywords: 'soc, splunk',
+        cvSummary: 'Original text',
+        letter: 'Original letter'
+      });
+      const pdfFile = path.join(tmpDir, 'sec.pdf');
+      fs.writeFileSync(pdfFile, createFormattedPdfBuffer('Sec CV'));
+      store.uploadCvPdfForProfile(created.savedId, pdfFile, 'Sec_CV.pdf');
+
+      // Edit keywords/text and ensure uploaded PDF metadata is preserved
+      const edited = store.saveCvProfile({
+        id: 'sec1',
+        name: 'IT-Säkerhet & Tech',
+        keywords: 'soc, splunk, wireshark',
+        cvSummary: 'Updated text',
+        letter: 'Updated letter'
+      });
+      const secProf = edited.cvProfiles.find((p) => p.id === 'sec1');
+      assert.equal(secProf.name, 'IT-Säkerhet & Tech');
+      assert.equal(secProf.cvFileName, 'Sec_CV.pdf');
+      assert.equal(secProf.cvSummary, 'Updated text');
+
+      // Recruiter contacts persist on applied jobs
+      const applied = store.upsertAppliedJob({
+        jobId: 'job-c1',
+        headline: 'SOC Analyst',
+        employer: 'Nordic Cyber AB',
+        status: 'confirmed',
+        contacts
+      });
+      assert.equal(applied.contacts.length, 2);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  } finally {
+    server.close();
   }
 });
