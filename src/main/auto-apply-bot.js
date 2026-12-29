@@ -20,7 +20,7 @@ import { execFile } from 'node:child_process';
 import { chromium } from 'playwright';
 import { createFormattedPdfBuffer } from './pdf-generator.js';
 
-export const ENGINE_VERSION = '4.12';
+export const ENGINE_VERSION = '4.13';
 const JOB_TIMEOUT_MS = 60000;
 const MAX_WIZARD_STEPS = 5;
 const CONFIRM_RX =
@@ -34,6 +34,22 @@ export function detectPendingAssessment(text) {
 const WIZARD_NEXT_RX = /^(nästa(\s+steg)?|fortsätt|gå\s+vidare|vidare|next(\s+step)?|continue|proceed)$/i;
 const SUBMIT_TEXT_RX =
   /^(skicka(\s+in)?(\s+ansökan)?|sök\s+tjänsten|slutför(\s+ansökan)?|spara\s+och\s+ansök|ansök(\s+nu)?|submit(\s+application)?|apply(\s+now)?)$/i;
+
+export function normalizePhoneForRetry(phone) {
+  const raw = String(phone || '').trim();
+  if (!raw) return '';
+  const compact = raw.replace(/[\s\-().]/g, '');
+  if (/^07\d{8}$/.test(compact)) {
+    return `+46${compact.slice(1)}`;
+  }
+  if (/^0\d{7,10}$/.test(compact)) {
+    return `+46${compact.slice(1)}`;
+  }
+  if (/^(?:\+46|0046)7\d{8}$/.test(compact)) {
+    return `0${compact.replace(/^(?:\+46|0046)/, '')}`;
+  }
+  return compact;
+}
 
 export function makeShortName(fullName) {
   const parts = String(fullName || 'Kandidat').trim().split(/\s+/);
@@ -773,6 +789,8 @@ async function extractUnansweredQuestionsInFrame(frame, frameIdx, passIdx = 0) {
       }
 
       // 4. Unfilled visible <select> dropdowns
+      const selectPlaceholderRx =
+        /^(vänligen\s+välj(\s+ett\s+alternativ)?|välj(\s+ett\s+alternativ|\s+alternativ)?|select(\s+an?\s+option|\s+one)?|choose(\s+an?\s+option)?|please\s+select|inget\s+valt|ingen\s+vald|ingen\s+markering|make\s+a\s+selection|--+|—+)$/i;
       for (const sel of document.querySelectorAll('select')) {
         if (!isVisible(sel) || isPointerLocked(sel)) continue;
         const curOpt = sel.options[sel.selectedIndex];
@@ -780,12 +798,20 @@ async function extractUnansweredQuestionsInFrame(frame, frameIdx, passIdx = 0) {
         const curTxt = cleanText(curOpt?.textContent || '').toLowerCase();
         const looksUnselected =
           !curVal ||
-          /^(välj|select|choose|--|please select|inget valt)/i.test(curTxt);
+          Boolean(curOpt?.disabled) ||
+          /^(null|undefined|placeholder|default|-1)$/i.test(curVal) ||
+          selectPlaceholderRx.test(curTxt);
         if (!looksUnselected) continue;
 
         const realOpts = Array.from(sel.options)
-          .map((o, idx) => ({ idx, value: o.value, text: cleanText(o.textContent) }))
-          .filter((o) => o.value && !/^(välj|select|choose|--)/i.test(o.text));
+          .map((o, idx) => ({ idx, value: o.value, text: cleanText(o.textContent), disabled: Boolean(o.disabled) }))
+          .filter(
+            (o) =>
+              !o.disabled &&
+              o.value &&
+              !/^(null|undefined|placeholder|default|-1)$/i.test(o.value.trim()) &&
+              !selectPlaceholderRx.test(o.text)
+          );
         if (!realOpts.length) continue;
 
         const container = findQuestionContainer(sel);
@@ -794,7 +820,13 @@ async function extractUnansweredQuestionsInFrame(frame, frameIdx, passIdx = 0) {
         if (container) container.setAttribute('data-platssok-qbox', qid);
 
         const lbl = (sel.id && document.querySelector(`label[for="${CSS.escape(sel.id)}"]`)) || null;
-        const qText = cleanText(lbl?.innerText || sel.getAttribute('aria-label') || extractHeading(container, realOpts.map((o) => o.text)));
+        const nearLbl =
+          lbl?.innerText ||
+          sel.getAttribute('aria-label') ||
+          extractHeading(container, realOpts.map((o) => o.text)) ||
+          sel.closest('div, fieldset')?.querySelector('label, legend, p')?.innerText ||
+          '';
+        const qText = cleanText(nearLbl);
         if (!qText) continue;
 
         questions.push({
@@ -883,9 +915,17 @@ async function applyOptionAnswersInFrame(frame, actions) {
           const sel = document.querySelector(`select[data-platssok-qid="${act.id}"]`);
           const wantedIdx = (act.indices || [])[0];
           if (sel && Number.isInteger(wantedIdx)) {
-            const realOpts = Array.from(sel.options).filter(
-              (o) => o.value && !/^(välj|select|choose|--)/i.test((o.textContent || '').trim())
-            );
+            const placeholderRx =
+              /^(vänligen\s+välj(\s+ett\s+alternativ)?|välj(\s+ett\s+alternativ|\s+alternativ)?|select(\s+an?\s+option|\s+one)?|choose(\s+an?\s+option)?|please\s+select|inget\s+valt|ingen\s+vald|ingen\s+markering|make\s+a\s+selection|--+|—+)$/i;
+            const realOpts = Array.from(sel.options).filter((o) => {
+              const txt = (o.textContent || '').replace(/\s+/g, ' ').trim();
+              return (
+                !o.disabled &&
+                o.value &&
+                !/^(null|undefined|placeholder|default|-1)$/i.test(o.value.trim()) &&
+                !placeholderRx.test(txt)
+              );
+            });
             const targetOpt = realOpts[wantedIdx];
             if (targetOpt) {
               sel.value = targetOpt.value;
@@ -983,7 +1023,15 @@ async function extractValidationErrorsAndSnapshot(page) {
             if (i.tagName === 'SELECT') return Boolean((i.value || '').trim());
             if (i.type === 'radio' || i.type === 'checkbox') return Boolean(i.checked);
             if (i.tagName === 'BUTTON' || i.getAttribute('role') === 'radio') {
-              return i.getAttribute('aria-checked') === 'true' || i.classList.contains('selected') || i.classList.contains('active');
+              return (
+                i.getAttribute('aria-checked') === 'true' ||
+                i.getAttribute('aria-pressed') === 'true' ||
+                i.getAttribute('data-state') === 'checked' ||
+                i.getAttribute('data-checked') === 'true' ||
+                i.classList.contains('selected') ||
+                i.classList.contains('active') ||
+                i.parentElement?.classList.contains('radioOn')
+              );
             }
             return Boolean((i.value || '').trim());
           });
@@ -1096,11 +1144,11 @@ async function waitForPostSubmitOutcome(page, maxWaitMs = 9500) {
   return { confirmed: false, pageText: finalText, diag: finalDiag || lastDiag };
 }
 
-async function fillContactInputsInFrame(frame, payload) {
+async function fillContactInputsInFrame(frame, payload, { forcePhoneValue = '' } = {}) {
   if (isTrackerFrameUrl(frame.url())) return 0;
 
   let filledFields = 0;
-  const fillIf = async (sel, val) => {
+  const fillIf = async (sel, val, forceOverwrite = false) => {
     if (!val) return;
     const strVal = String(val);
     const locator = frame.locator(sel);
@@ -1130,13 +1178,14 @@ async function fillContactInputsInFrame(frame, payload) {
         .catch(() => false);
       if (unavailable) continue;
       const cur = await el.inputValue({ timeout: 1500 }).catch(() => '');
-      if (cur && cur.trim()) return;
+      if (cur && cur.trim() && !forceOverwrite) return;
+      if (forceOverwrite && cur.trim() === strVal.trim()) return;
       const ok = await el
         .fill(strVal, { timeout: 2500 })
         .then(() => true)
         .catch(() => false);
       let stuck = ok ? await el.inputValue({ timeout: 1000 }).catch(() => '') : '';
-      if (!stuck) {
+      if (!stuck || (forceOverwrite && stuck.trim() !== strVal.trim())) {
         // Fallback for controlled inputs where Playwright fill() did not commit value
         stuck = await el
           .evaluate((node, v) => {
@@ -1168,7 +1217,11 @@ async function fillContactInputsInFrame(frame, payload) {
   await fillIf('input[name*="last" i], input[id*="last" i], input[placeholder*="Efternamn" i], input[autocomplete="family-name"]', payload.lastName);
   await fillIf('input[name="name" i], input[placeholder*="Fullständigt namn" i], input[placeholder*="Ditt namn" i], input[autocomplete="name"]', payload.fullName);
   await fillIf('input[type="email"], input[name*="mail" i], input[placeholder*="E-post" i], input[autocomplete="email"]', payload.applicantEmail);
-  await fillIf('input[type="tel"], input[name*="phone" i], input[name*="telefon" i], input[placeholder*="Telefon" i], input[autocomplete="tel"]', payload.phone);
+  await fillIf(
+    'input[type="tel"], input[name*="phone" i], input[name*="telefon" i], input[placeholder*="Telefon" i], input[autocomplete="tel"]',
+    forcePhoneValue || payload.phone,
+    Boolean(forcePhoneValue)
+  );
   await fillIf('input[name*="city" i], input[name*="ort" i], input[placeholder*="Ort" i], input[autocomplete="address-level2"]', payload.city);
   await fillIf('input[name*="zip" i], input[name*="post" i], input[placeholder*="Postnummer" i], input[autocomplete="postal-code"]', payload.postalCode);
   await fillIf('input[name*="address" i], input[name*="adress" i], input[autocomplete="street-address"]', payload.address);
@@ -1263,7 +1316,7 @@ async function fillStandardFieldsInFrame(frame, payload, files, pushStep) {
   // Upload CV / Cover Letter BEFORE filling contact inputs: ATS platforms like Teamtailor
   // run an async resume-parser after CV upload that can overwrite/reset contact fields.
   const fileInputs = frame.locator('input[type="file"]');
-  const fileCount = Math.min(4, await fileInputs.count().catch(() => 0));
+  const fileCount = Math.min(6, await fileInputs.count().catch(() => 0));
   let uploadedCv = false;
   let uploadedLetter = false;
   let uploadedAnyFile = false;
@@ -1271,13 +1324,34 @@ async function fillStandardFieldsInFrame(frame, payload, files, pushStep) {
     const fi = fileInputs.nth(i);
     const alreadyHasFile = await fi.evaluate((el) => Boolean(el.files && el.files.length > 0)).catch(() => false);
     if (alreadyHasFile) continue;
-    const meta = await fi
+    const info = await fi
       .evaluate((el) => {
         const lbl = el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`)?.innerText || '' : '';
-        const boxTxt = (el.closest('label, .form-group, .field, div.mb-24, section, div')?.innerText || '').slice(0, 160);
-        return `${el.name || ''} ${el.id || ''} ${el.getAttribute('aria-label') || ''} ${lbl} ${boxTxt}`.toLowerCase();
+        let boxTxt = '';
+        let cur = el.closest('label, .form-group, .field, div.mb-24, section, div');
+        for (let step = 0; step < 4 && cur && cur !== document.body; step++) {
+          if (cur.querySelectorAll('input[type="file"]').length > 1) break;
+          const t = (cur.innerText || '').trim();
+          if (t.length >= 3) {
+            boxTxt = t.slice(0, 160);
+            break;
+          }
+          cur = cur.parentElement;
+        }
+        const accept = (el.getAttribute('accept') || '').toLowerCase();
+        const meta = `${el.name || ''} ${el.id || ''} ${el.getAttribute('aria-label') || ''} ${lbl} ${boxTxt}`.toLowerCase();
+        return { meta, accept };
       })
-      .catch(() => '');
+      .catch(() => ({ meta: '', accept: '' }));
+
+    const { meta, accept } = info;
+    const isMediaOnlyAccept =
+      /(image\/|video\/|audio\/|\.(png|jpe?g|gif|webp|svg|mp4|mov)\b)/i.test(accept) &&
+      !/(pdf|msword|wordprocessingml|\*\/\*)/i.test(accept);
+    const isAvatarMeta =
+      /\b(profilbild|profile.?pic|avatar|porträtt|portrait|foto|photo|bild|image)\b/i.test(meta) &&
+      !/\b(cv|resume|merit|brev|cover|letter|document|dokument|fil)\b/i.test(meta);
+    if (isMediaOnlyAccept || isAvatarMeta) continue;
 
     const isExplicitCv = /\bcv\b|resume|merit/i.test(meta) && !/övriga|additional|other|brev|cover|letter/i.test(meta);
     const wantsLetter =
@@ -1302,8 +1376,8 @@ async function fillStandardFieldsInFrame(frame, payload, files, pushStep) {
   }
 
   if (uploadedAnyFile) {
-    // Allow async CV upload / resume-parser autofill callbacks to settle before filling contact fields
-    await frame.waitForTimeout(800).catch(() => {});
+    // Allow async CV upload / resume-parser autofill callbacks and AJAX dropzones to settle
+    await frame.waitForTimeout(900).catch(() => {});
   }
 
   filledFields += await fillContactInputsInFrame(frame, payload);
@@ -1495,11 +1569,17 @@ async function solveAllScreeningQuestionsHybrid(page, payload, pushStep, unanswe
   return { frameByQid };
 }
 
-async function ensureUnlockedStandardFields(page, payload, pushStep, contactStepLabel = 'Fyllde i %d kontaktuppgifter i upplåst sektion') {
+async function ensureUnlockedStandardFields(
+  page,
+  payload,
+  pushStep,
+  contactStepLabel = 'Fyllde i %d kontaktuppgifter i upplåst sektion',
+  { forcePhoneValue = '' } = {}
+) {
   let touched = 0;
   for (const frame of page.frames()) {
     if (isTrackerFrameUrl(frame.url())) continue;
-    const contacts = await fillContactInputsInFrame(frame, payload);
+    const contacts = await fillContactInputsInFrame(frame, payload, { forcePhoneValue });
     if (contacts > 0) {
       touched += contacts;
       pushStep(contactStepLabel.replace('%d', String(contacts)));
@@ -1771,7 +1851,7 @@ async function waitForHandoverCompletion(browser, context, sessionFile, holder, 
 async function solveCustomComboboxesOnPage(page, payload, pushStep, unansweredOut, passIdx = 0) {
   let answeredCount = 0;
   const placeholderRx =
-    /^(|välj\.{0,3}|välj alternativ|select\.{0,3}|select one|choose\.{0,3}|please select|ingen vald|inget valt|ingen markering|no selection|-+|—+)$/i;
+    /^(|vänligen\s+välj(\s+ett\s+alternativ)?|välj(\s+ett\s+alternativ|\s+alternativ)?\.{0,3}|select(\s+an?\s+option|\s+one)?\.{0,3}|choose(\s+an?\s+option)?\.{0,3}|please\s+select|ingen\s+vald|inget\s+valt|ingen\s+markering|no\s+selection|make\s+a\s+selection|-+|—+)$/i;
   const skipLabelRx = /cookie|språk på sidan|site language|landskod|dial code|country code|telefonkod/i;
   const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
   const isBoolOpt = (optText, wanted) => {
@@ -1786,7 +1866,7 @@ async function solveCustomComboboxesOnPage(page, payload, pushStep, unansweredOu
     if (isTrackerFrameUrl(frame.url())) continue;
 
     const triggers = frame.locator(
-      '[role="combobox"], button[aria-haspopup="listbox"], [class*="select__control"]'
+      '[role="combobox"], button[aria-haspopup="listbox"], [class*="select__control"], .field button[type="button"], .form-group button[type="button"], [class*="question" i] button[type="button"]'
     );
     const count = Math.min(35, await triggers.count().catch(() => 0));
 
@@ -1807,6 +1887,10 @@ async function solveCustomComboboxesOnPage(page, payload, pushStep, unansweredOu
           }
           if (el.tagName === 'SELECT') return { skip: true };
           if (el.tagName === 'INPUT' && el.closest('[class*="select__control"]')) return { skip: true };
+          const isExplicitCombo =
+            el.getAttribute('role') === 'combobox' ||
+            el.getAttribute('aria-haspopup') === 'listbox' ||
+            /select__control/i.test(el.className || '');
 
           const currentText = (
             el.value ||
@@ -1816,6 +1900,14 @@ async function solveCustomComboboxesOnPage(page, payload, pushStep, unansweredOu
           )
             .replace(/\s+/g, ' ')
             .trim();
+          if (
+            !isExplicitCombo &&
+            !/^(vänligen\s+välj(\s+ett\s+alternativ)?|välj(\s+ett\s+alternativ|\s+alternativ)?\.{0,3}|select(\s+an?\s+option|\s+one)?\.{0,3}|choose(\s+an?\s+option)?\.{0,3}|please\s+select)$/i.test(
+              currentText
+            )
+          ) {
+            return { skip: true };
+          }
 
           let label = '';
           if (el.id) {
@@ -2023,6 +2115,58 @@ async function solveCustomComboboxesOnPage(page, payload, pushStep, unansweredOu
     pushStep(`Valde alternativ i ${answeredCount} moderna rullgardinsmenyer (ARIA/React)`);
   }
   return answeredCount;
+}
+
+async function dismissCookieBannerOnPage(page) {
+  const selector = [
+    'button:has-text("Jag samtycker")',
+    'button:has-text("Samtyck")',
+    'button:has-text("Acceptera alla")',
+    'button:has-text("Godkänn alla")',
+    'button:has-text("Tillåt alla")',
+    'button:has-text("Accept all")',
+    'button:has-text("Acceptera")',
+    'button:has-text("Godkänn")',
+    'button:has-text("Accept")',
+    'button:has-text("I agree")',
+    '.fc-cta-consent',
+    '[class*="cookie" i] button:has-text("OK")'
+  ].join(', ');
+
+  for (const frame of page.frames()) {
+    if (isTrackerFrameUrl(frame.url())) continue;
+    const candidates = frame.locator(selector);
+    const count = Math.min(8, await candidates.count().catch(() => 0));
+    for (let i = 0; i < count; i++) {
+      const btn = candidates.nth(i);
+      if (!(await btn.isVisible().catch(() => false))) continue;
+      const isConsent = await btn
+        .evaluate((el) => {
+          const inConsentRoot = Boolean(
+            el.closest(
+              '.fc-consent-root, .fc-dialog-container, [id*="cookie" i], [class*="cookie" i], [class*="consent" i], [id*="cmp" i], [class*="gdpr" i], [role="dialog"]'
+            )
+          );
+          // Avoid clicking an application form's submit button unless inside a CMP/cookie dialog
+          if (el.closest('form') && !inConsentRoot) return false;
+          const txt = (el.innerText || el.value || el.getAttribute('aria-label') || '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .toLowerCase();
+          if (/hantera|manage|inställningar|settings|avvisa|neka|reject|decline|lista över/i.test(txt)) return false;
+          return (
+            inConsentRoot ||
+            /^(jag samtycker|samtyck|acceptera alla|godkänn alla|tillåt alla|accept all|i agree|consent)$/i.test(txt)
+          );
+        })
+        .catch(() => false);
+      if (!isConsent) continue;
+      await btn.click({ timeout: 2500 }).catch(() => {});
+      await page.waitForTimeout(450);
+      return true;
+    }
+  }
+  return false;
 }
 
 export class AutoApplyEngine {
@@ -2462,19 +2606,12 @@ export class AutoApplyEngine {
           };
         }
 
-        const cookieBtn = page
-          .locator(
-            'button:has-text("Acceptera alla"), button:has-text("Acceptera"), button:has-text("Godkänn"), button:has-text("Tillåt alla"), button:has-text("Accept all"), button:has-text("Accept")'
-          )
-          .first();
-        if (await cookieBtn.isVisible().catch(() => false)) {
-          await cookieBtn.click({ timeout: 2500 }).catch(() => {});
-          await page.waitForTimeout(500);
-        }
+        await dismissCookieBannerOnPage(page);
 
         let attemptedAxfoodLogin = false;
         for (let step = 0; step < 2; step++) {
           if (holder.cancelled) throw new Error('Avbruten av användaren.');
+          await dismissCookieBannerOnPage(page);
           const axRes = await handleAxfoodLogin(page, payload, pushStep);
           if (axRes.attempted) attemptedAxfoodLogin = true;
           const alreadyOnAppForm = await page
@@ -2495,7 +2632,26 @@ export class AutoApplyEngine {
           if (alreadyOnAppForm) break;
 
           const applyCandidates = page.locator(
-            'a:has-text("Ansök om jobbet"), button:has-text("Ansök om jobbet"), a:has-text("Ansök nu"), button:has-text("Ansök nu"), a:has-text("Ansök"), button:has-text("Ansök"), a:has-text("Apply now"), button:has-text("Apply now"), a:has-text("Apply"), button:has-text("Apply")'
+            [
+              'a:has-text("Ansök om jobbet")',
+              'button:has-text("Ansök om jobbet")',
+              'a:has-text("Sök det här jobbet")',
+              'button:has-text("Sök det här jobbet")',
+              'a:has-text("Sök jobbet")',
+              'button:has-text("Sök jobbet")',
+              'a:has-text("Sök tjänsten")',
+              'button:has-text("Sök tjänsten")',
+              'a:has-text("Ansök nu")',
+              'button:has-text("Ansök nu")',
+              'a:has-text("Ansök")',
+              'button:has-text("Ansök")',
+              'a:has-text("Sök här")',
+              'button:has-text("Sök här")',
+              'a:has-text("Apply now")',
+              'button:has-text("Apply now")',
+              'a:has-text("Apply")',
+              'button:has-text("Apply")'
+            ].join(', ')
           );
           const candCount = Math.min(20, await applyCandidates.count().catch(() => 0));
           let applyBtn = null;
@@ -2504,10 +2660,13 @@ export class AutoApplyEngine {
             if (!(await cand.isVisible().catch(() => false))) continue;
             const okCand = await cand
               .evaluate((el) => {
-                if (el.closest('nav, header')) return false;
+                if (el.closest('nav, header, .fc-consent-root, [class*="cookie" i], [id*="cookie" i]')) return false;
                 const t = (el.innerText || el.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                if (/ansökningar|linkedin|logga in|sign in/i.test(t)) return false;
-                return /^(ansök(\s+om\s+jobbet|\s+nu|\s+här)?|apply(\s+now|\s+for\s+this\s+job)?)$/i.test(t) || /ansök om|apply now|ansök nu/.test(t);
+                if (/ansökningar|linkedin|logga in|sign in|lediga jobb|^sök jobb$/i.test(t)) return false;
+                return (
+                  /^(ansök(\s+om\s+jobbet|\s+nu|\s+här)?|sök(\s+det\s+här)?\s+(jobbet|tjänsten)|sök\s+här|apply(\s+now|\s+for\s+this\s+job)?)$/i.test(t) ||
+                  /ansök om|apply now|ansök nu|sök det här jobbet|sök jobbet|sök tjänsten/.test(t)
+                );
               })
               .catch(() => false);
             if (okCand) {
@@ -2527,6 +2686,7 @@ export class AutoApplyEngine {
           }
           await page.waitForLoadState('networkidle', { timeout: 3500 }).catch(() => {});
           await page.waitForTimeout(1000);
+          await dismissCookieBannerOnPage(page);
           pushStep(`Klickade vidare till ansökningsformulär (${page.url()})`);
         }
 
@@ -2754,12 +2914,17 @@ export class AutoApplyEngine {
           } else {
             let diag = outcome.diag;
             if (diag.errors.length && payload.autoSubmit && !unansweredQuestions.some((q) => q.required)) {
-              // If validation failed because async JS/Turbo reset contact/consent fields, refill once and retry Submit
+              // If validation failed because async JS/Turbo reset contact/consent fields or phone format was rejected, refill once and retry Submit
+              const hasPhoneErr = /giltigt telefonnummer|invalid phone|valid phone|phone number/i.test(
+                diag.errors.join(' ')
+              );
+              const altPhone = hasPhoneErr ? normalizePhoneForRetry(payload.phone) : '';
               const refilled = await ensureUnlockedStandardFields(
                 page,
                 payload,
                 pushStep,
-                'Återställde %d saknade kontaktuppgifter efter valideringsfel'
+                'Återställde %d saknade kontaktuppgifter efter valideringsfel',
+                { forcePhoneValue: altPhone }
               );
               if (refilled > 0) {
                 const retried = await clickSubmitButtonOnPage(page, pushStep);

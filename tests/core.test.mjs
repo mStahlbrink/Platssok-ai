@@ -31,7 +31,8 @@ import {
   matchCustomQAForOptions,
   makeShortName,
   detectBrowserEngine,
-  detectPendingAssessment
+  detectPendingAssessment,
+  normalizePhoneForRetry
 } from '../src/main/auto-apply-bot.js';
 import { DesktopStorage, buildActivityReportCsv, keywordMatchesText } from '../src/main/storage.js';
 import { compareSemver } from '../src/main/semver.js';
@@ -1771,6 +1772,203 @@ test('v4.9 external job URL parser (JSON-LD & HTML), job highlights, recruiter c
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  } finally {
+    server.close();
+  }
+});
+
+test('AutoApplyEngine dismisses Funding Choices "Jag samtycker" modal and clicks "Sök det här jobbet" entry button', async (t) => {
+  if (!detectBrowserEngine().available) {
+    t.skip('No local Chromium/Edge/Chrome available in this environment');
+    return;
+  }
+
+  const landingHtml = `<!DOCTYPE html><html lang="sv"><head><style>
+    .fc-consent-root { position: fixed; inset: 0; background: rgba(0,0,0,0.5); z-index: 9999; display: flex; align-items: center; justify-content: center; }
+    .fc-dialog { background: #fff; padding: 24px; }
+  </style></head><body>
+    <div class="fc-consent-root" id="cmp-overlay">
+      <div class="fc-dialog">
+        <p>Vi behöver samtycke för att hantera personuppgifter.</p>
+        <button type="submit" id="cmp-manage">Hantera alternativ</button>
+        <button type="submit" id="cmp-accept">Jag samtycker</button>
+      </div>
+    </div>
+    <main>
+      <h1>Extrajobb på lager i Linköping</h1>
+      <a href="/apply" id="apply-entry">Sök det här jobbet</a>
+    </main>
+    <script>
+      document.getElementById('cmp-accept').addEventListener('click', () => {
+        document.getElementById('cmp-overlay').remove();
+      });
+    </script>
+  </body></html>`;
+
+  const applyHtml = `<!DOCTYPE html><html lang="sv"><body>
+    <form id="app-form">
+      <input type="text" name="first_name" placeholder="Förnamn" required />
+      <input type="text" name="last_name" placeholder="Efternamn" required />
+      <input type="email" name="email" placeholder="E-post" required />
+      <input type="file" name="cv" />
+      <textarea name="cover_letter" placeholder="Personligt brev"></textarea>
+      <button type="submit">Skicka ansökan</button>
+    </form>
+    <div id="done"></div>
+    <script>
+      document.getElementById('app-form').addEventListener('submit', (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        if (fd.get('first_name') === 'Anna' && fd.get('email') === 'anna@example.com') {
+          document.getElementById('done').innerText = 'Tack för din ansökan!';
+        }
+      });
+    </script>
+  </body></html>`;
+
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(req.url === '/apply' ? applyHtml : landingHtml);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const engine = new AutoApplyEngine(null);
+
+  try {
+    const res = await engine.run({
+      url: `http://127.0.0.1:${port}/`,
+      firstName: 'Anna',
+      lastName: 'Lindqvist',
+      fullName: 'Anna Lindqvist',
+      applicantEmail: 'anna@example.com',
+      phone: '070-123 45 67',
+      coverLetter: 'Hej! Jag söker tjänsten i Linköping.',
+      cvPdfBase64: createFormattedPdfBuffer('CV Anna Lindqvist').toString('base64'),
+      autoSubmit: true,
+      headless: true,
+      facts: { license: 'Inget körkort', forklift: 'Inget truckkort' },
+      customQA: []
+    });
+    assert.equal(res.confirmed, true, `Expected confirmed submit after dismissing CMP & clicking Sök det här jobbet, got: ${res.error} | steps: ${(res.steps || []).join(' -> ')}`);
+    assert.equal(res.submitted, true);
+  } finally {
+    server.close();
+  }
+});
+
+test('AutoApplyEngine handles Hailey HR "Vänligen välj ett alternativ" selects, image/* avatar inputs, and phone-format validation retry', async (t) => {
+  assert.equal(normalizePhoneForRetry('070-123 45 67'), '+46701234567');
+  assert.equal(normalizePhoneForRetry('+46701234567'), '0701234567');
+
+  if (!detectBrowserEngine().available) {
+    t.skip('No local Chromium/Edge/Chrome available in this environment');
+    return;
+  }
+
+  const haileyHtml = `<!DOCTYPE html><html lang="sv"><body>
+    <form id="hailey-form" novalidate>
+      <section>
+        <h3>Kontaktuppgifter</h3>
+        <div class="field"><label for="fn">Förnamn *</label><input id="fn" name="first_name" type="text" /></div>
+        <div class="field"><label for="ln">Efternamn *</label><input id="ln" name="last_name" type="text" /></div>
+        <div class="field"><label for="em">Email *</label><input id="em" name="email" type="email" /></div>
+        <div class="field">
+          <label for="ph">Telefon *</label>
+          <input id="ph" name="phone" type="tel" placeholder="Ange telefon här" />
+          <div class="field-error" id="err-ph" style="display:none">Detta fält kräver ett giltigt telefonnummer</div>
+        </div>
+        <div class="field"><label for="avatar">Profilbild</label><input id="avatar" type="file" accept="image/*" /></div>
+      </section>
+      <section>
+        <h3>Ansökan</h3>
+        <div class="field">
+          <label for="exp_sel">Hur många års erfarenhet har du inom lager och logistik? *</label>
+          <select id="exp_sel" name="exp_years">
+            <option value="-1">Vänligen välj ett alternativ</option>
+            <option value="0">Ingen erfarenhet</option>
+            <option value="1">1-2 år</option>
+          </select>
+          <div class="field-error" id="err-exp" style="display:none">Detta fält måste anges</div>
+        </div>
+        <div class="field">
+          <label>Ladda upp CV *</label>
+          <div><input id="cv_file" type="file" accept=".pdf,application/pdf" /></div>
+          <div class="field-error" id="err-cv" style="display:none">En fil måste laddas upp</div>
+        </div>
+        <div class="field">
+          <label for="cov">Personligt brev</label>
+          <textarea id="cov" name="cover_letter"></textarea>
+        </div>
+      </section>
+      <button type="submit">Skicka in ansökan</button>
+    </form>
+    <div id="out"></div>
+    <script>
+      document.getElementById('hailey-form').addEventListener('submit', (e) => {
+        e.preventDefault();
+        const fn = document.getElementById('fn').value.trim();
+        const ln = document.getElementById('ln').value.trim();
+        const em = document.getElementById('em').value.trim();
+        const ph = document.getElementById('ph').value.trim();
+        const exp = document.getElementById('exp_sel').value;
+        const cvFiles = document.getElementById('cv_file').files;
+
+        const phoneValid = /^\\+467\\d{8}$/.test(ph);
+        const expValid = exp === '0' || exp === '1';
+        const cvValid = Boolean(cvFiles && cvFiles.length > 0 && /\\.pdf$/i.test(cvFiles[0].name));
+
+        document.getElementById('err-ph').style.display = phoneValid ? 'none' : 'block';
+        document.getElementById('err-exp').style.display = expValid ? 'none' : 'block';
+        document.getElementById('err-cv').style.display = cvValid ? 'none' : 'block';
+
+        if (fn && ln && em && phoneValid && expValid && cvValid) {
+          document.getElementById('out').innerText = 'Tack för din ansökan!';
+        } else {
+          // Simulate SPA re-render clearing uncontrolled DOM text inputs on failed submit
+          document.getElementById('fn').value = '';
+          document.getElementById('ln').value = '';
+          document.getElementById('em').value = '';
+          document.getElementById('ph').value = '';
+          document.getElementById('cov').value = '';
+        }
+      });
+    </script>
+  </body></html>`;
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(haileyHtml);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const engine = new AutoApplyEngine(null);
+
+  try {
+    const res = await engine.run({
+      url: `http://127.0.0.1:${port}/`,
+      firstName: 'Anna',
+      lastName: 'Lindqvist',
+      fullName: 'Anna Lindqvist',
+      applicantEmail: 'anna@example.com',
+      phone: '070-123 45 67',
+      coverLetter: 'Hej! Jag söker tjänsten som lagerarbetare.',
+      cvPdfBase64: createFormattedPdfBuffer('CV Anna Lindqvist').toString('base64'),
+      autoSubmit: true,
+      headless: true,
+      facts: { license: 'Inget körkort', forklift: 'Inget truckkort' },
+      customQA: [],
+      solveQuestionsWithAI: async (questions) => {
+        const answers = new Map();
+        for (const q of questions) {
+          if (q.question.includes('lager')) {
+            answers.set(q.id, { id: q.id, status: 'answered', selectedOptionIndices: [1], textValue: '' });
+          }
+        }
+        return { answers, model: 'mock-gemini', error: '' };
+      }
+    });
+    assert.equal(res.confirmed, true, `Expected confirmed submit on Hailey HR form, got: ${res.error} | steps: ${(res.steps || []).join(' -> ')}`);
+    assert.equal(res.submitted, true);
   } finally {
     server.close();
   }
