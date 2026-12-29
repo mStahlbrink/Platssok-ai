@@ -29,6 +29,8 @@ import {
   decideBooleanAnswer,
   matchSelectAnswer,
   matchCustomQAForOptions,
+  findOptionIndexForAnswer,
+  parseBooleanAnswer,
   makeShortName,
   detectBrowserEngine,
   detectPendingAssessment,
@@ -1969,6 +1971,172 @@ test('AutoApplyEngine handles Hailey HR "Vänligen välj ett alternativ" selects
     });
     assert.equal(res.confirmed, true, `Expected confirmed submit on Hailey HR form, got: ${res.error} | steps: ${(res.steps || []).join(' -> ')}`);
     assert.equal(res.submitted, true);
+  } finally {
+    server.close();
+  }
+});
+
+test('Boolean Q&A matching never mistakes Swedish "jag" for "Ja" and enforces Profile license/forklift settings', async (t) => {
+  // 1. Exact regression: "Nej, jag har inte körkort..." contains "jag" (which contains substring "ja")
+  const drivingQA = [
+    {
+      q: 'Har du körkort för personbil (B-körkort)?',
+      a: 'Nej, jag har inte körkort utan förlitar mig på kollektivtrafik och att cykla/gå.'
+    },
+    {
+      q: 'Har du truckkort (t.ex. A1-A4, B1-B4)?',
+      a: 'Nej, jag har inget truckkort i nuläget.'
+    },
+    {
+      q: 'Har du erfarenhet av arbete inom e-handel eller orderhantering?',
+      a: 'Nej, men jag är snabb att lära mig nya system och processer.'
+    },
+    {
+      q: 'Har du några biverkningar eller hälsotillstånd som kan påverka ditt arbete?',
+      a: 'Nej, jag har god hälsa och fysik som klarar av ett rörligt arbete.'
+    },
+    {
+      q: 'Har du fyllt 18 år?',
+      a: 'Ja, jag är 23 år gammal.'
+    }
+  ];
+
+  assert.deepEqual(
+    matchCustomQAForOptions('Har du körkort? *', ['Ja', 'Nej'], drivingQA),
+    { matched: true, indices: [1], textValue: '' }
+  );
+  assert.deepEqual(
+    matchCustomQAForOptions('Har du truckkort? *', ['Ja', 'Nej'], drivingQA),
+    { matched: true, indices: [1], textValue: '' }
+  );
+  assert.deepEqual(
+    matchCustomQAForOptions('Har du erfarenhet av arbete inom e-handel?', ['Ja', 'Nej'], drivingQA),
+    { matched: true, indices: [1], textValue: '' }
+  );
+  assert.deepEqual(
+    matchCustomQAForOptions('Har du fyllt 18 år?', ['Ja', 'Nej'], drivingQA),
+    { matched: true, indices: [0], textValue: '' }
+  );
+
+  // 2. parseBooleanAnswer must never treat "Jag ..." or "Januari" as "ja"
+  assert.equal(parseBooleanAnswer('Nej, jag har inte körkort'), 'nej');
+  assert.equal(parseBooleanAnswer('Jag har inget körkort'), 'nej');
+  assert.equal(parseBooleanAnswer('Jag saknar erfarenhet'), 'nej');
+  assert.equal(parseBooleanAnswer('Inget körkort'), 'nej');
+  assert.equal(parseBooleanAnswer('Januari 2027'), null);
+  assert.equal(parseBooleanAnswer('Jag är öppen för heltid och deltid'), null);
+  assert.equal(parseBooleanAnswer('Ja, absolut'), 'ja');
+
+  // 3. findOptionIndexForAnswer must not match "Ja" inside "jag" or positive classes inside negated text
+  assert.equal(findOptionIndexForAnswer('Nej, jag har inte körkort', ['Ja', 'Nej']), 1);
+  assert.equal(findOptionIndexForAnswer('Jag har inget körkort', ['Ja', 'Nej']), 1);
+  assert.equal(findOptionIndexForAnswer('Nej, jag har inte B-körkort', ['B-körkort', 'C-körkort', 'Inget körkort']), 2);
+  assert.equal(findOptionIndexForAnswer('Nej, jag har inte B-körkort', ['B-körkort', 'C-körkort']), -1);
+  assert.equal(findOptionIndexForAnswer('Sverige', ['Norge', 'Sverige', 'Danmark']), 1);
+
+  // 4. Structured Profile Settings (Inget körkort / empty / B-körkort vs C-körkort)
+  assert.deepEqual(
+    decideBooleanAnswer('Har du körkort? *', {
+      facts: { license: 'Inget körkort', forklift: 'Inget truckkort' },
+      customQA: [{ q: 'Har du körkort?', a: 'Ja' }] // stale contradictory Q&A must NOT override Inget körkort setting
+    }),
+    { answer: 'nej', matched: true }
+  );
+  assert.deepEqual(
+    decideBooleanAnswer('Har du körkort?', { facts: { license: '' }, customQA: [] }),
+    { answer: 'nej', matched: true }
+  );
+  assert.deepEqual(
+    decideBooleanAnswer('Har du C-körkort?', { facts: { license: 'B-körkort' }, customQA: [] }),
+    { answer: 'nej', matched: true }
+  );
+  assert.deepEqual(
+    decideBooleanAnswer('Har du B-körkort?', { facts: { license: 'B-körkort' }, customQA: [] }),
+    { answer: 'ja', matched: true }
+  );
+  assert.equal(matchSelectAnswer('Har du körkort?', { facts: { license: '' } }), 'Nej');
+  assert.equal(matchSelectAnswer('Har du truckkort?', { facts: { forklift: '' } }), 'Nej');
+
+  // 5. End-to-end Playwright check on HaileyHR-style segmented Ja/Nej toggle radios
+  if (!detectBrowserEngine().available) {
+    t.skip('No local Chromium/Edge/Chrome available in this environment');
+    return;
+  }
+
+  let submittedValues = null;
+  const formHtml = `<!DOCTYPE html><html lang="sv"><body>
+    <form id="f">
+      <input name="first_name" type="text" />
+      <input name="last_name" type="text" />
+      <input name="email" type="email" />
+      <fieldset>
+        <legend>Talar du flytande svenska i tal och skrift? *</legend>
+        <label for="q0-0"><input type="radio" id="q0-0" name="swedish" value="true" style="opacity:0" /><span>Ja</span></label>
+        <label for="q0-1"><input type="radio" id="q0-1" name="swedish" value="false" style="opacity:0" /><span>Nej</span></label>
+      </fieldset>
+      <fieldset>
+        <legend>Har du körkort? *</legend>
+        <label for="q1-0"><input type="radio" id="q1-0" name="license" value="true" style="opacity:0" /><span>Ja</span></label>
+        <label for="q1-1"><input type="radio" id="q1-1" name="license" value="false" style="opacity:0" /><span>Nej</span></label>
+      </fieldset>
+      <fieldset>
+        <legend>Har du truckkort? *</legend>
+        <label for="q2-0"><input type="radio" id="q2-0" name="forklift" value="true" style="opacity:0" /><span>Ja</span></label>
+        <label for="q2-1"><input type="radio" id="q2-1" name="forklift" value="false" style="opacity:0" /><span>Nej</span></label>
+      </fieldset>
+      <button type="submit">Skicka in ansökan</button>
+    </form>
+    <div id="done"></div>
+    <script>
+      document.getElementById('f').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        const body = JSON.stringify({
+          swedish: fd.get('swedish'),
+          license: fd.get('license'),
+          forklift: fd.get('forklift')
+        });
+        await fetch('/submit', { method: 'POST', body });
+        document.getElementById('done').innerText = 'Tack för din ansökan!';
+      });
+    </script>
+  </body></html>`;
+
+  const server = http.createServer((req, res) => {
+    if (req.url === '/submit' && req.method === 'POST') {
+      let data = '';
+      req.on('data', (c) => (data += c));
+      req.on('end', () => {
+        submittedValues = JSON.parse(data);
+        res.writeHead(200);
+        res.end('ok');
+      });
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(formHtml);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const engine = new AutoApplyEngine(null);
+
+  try {
+    const res = await engine.run({
+      url: `http://127.0.0.1:${port}/`,
+      firstName: 'Anna',
+      lastName: 'Lindqvist',
+      fullName: 'Anna Lindqvist',
+      applicantEmail: 'anna@example.com',
+      phone: '070-123 45 67',
+      coverLetter: 'Hej! Jag söker tjänsten.',
+      cvPdfBase64: createFormattedPdfBuffer('CV Anna Lindqvist').toString('base64'),
+      autoSubmit: true,
+      headless: true,
+      facts: { license: 'Inget körkort', forklift: 'Inget truckkort' },
+      customQA: drivingQA
+    });
+    assert.equal(res.confirmed, true, `Expected confirmed submit, got: ${res.error}`);
+    assert.deepEqual(submittedValues, { swedish: 'true', license: 'false', forklift: 'false' });
   } finally {
     server.close();
   }

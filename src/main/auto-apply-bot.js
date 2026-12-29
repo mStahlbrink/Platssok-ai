@@ -20,7 +20,7 @@ import { execFile } from 'node:child_process';
 import { chromium } from 'playwright';
 import { createFormattedPdfBuffer } from './pdf-generator.js';
 
-export const ENGINE_VERSION = '4.13';
+export const ENGINE_VERSION = '4.14';
 const JOB_TIMEOUT_MS = 60000;
 const MAX_WIZARD_STEPS = 5;
 const CONFIRM_RX =
@@ -73,38 +73,203 @@ export function isTrackerFrameUrl(url) {
 }
 
 // Pure screening-question helpers (directly unit-tested!)
+function escapeRx(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function hasWholePhrase(haystack, needle) {
+  if (!haystack || !needle) return false;
+  if (haystack === needle) return true;
+  const rx = new RegExp(`(?<![\\p{L}\\p{N}])${escapeRx(needle)}(?![\\p{L}\\p{N}])`, 'u');
+  return rx.test(haystack);
+}
+
+export function isNegativeFact(val) {
+  const v = String(val || '').toLowerCase().trim();
+  return !v || /\b(inget|ingen|nej|saknar|none|no)\b/i.test(v);
+}
+
+export function parseBooleanAnswer(text) {
+  const t = String(text || '')
+    .toLowerCase()
+    .replace(/^[*"'«»(\s]+/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!t) return null;
+  if (/^(nej|no|false)(?:$|[\s,.;:!–—\-/])/i.test(t)) return 'nej';
+  if (/^(ja|yes|true)(?:$|[\s,.;:!–—\-/])/i.test(t)) return 'ja';
+  if (
+    /^(inget|ingen|inte|saknar|none)(?:$|[\s,.;:!–—\-/])/i.test(t) ||
+    /^jag\s+(har\s+(inte|inget|ingen)|saknar|kan\s+inte|vill\s+inte|är\s+inte)\b/i.test(t)
+  ) {
+    return 'nej';
+  }
+  return null;
+}
+
+function isBooleanOption(optText, wanted) {
+  const t = String(optText || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  if (wanted === 'ja') return /^(ja|yes)(?:$|[\s,.;:!–—\-/])/i.test(t);
+  if (wanted === 'nej') return /^(nej|no)(?:$|[\s,.;:!–—\-/])/i.test(t);
+  return false;
+}
+
+function decideAuthoritativeFactBoolean(questionText, payload) {
+  const q = String(questionText || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  const f = payload?.facts || {};
+  const hasLicenseFact = Object.prototype.hasOwnProperty.call(f, 'license');
+  const hasForkliftFact = Object.prototype.hasOwnProperty.call(f, 'forklift');
+
+  const asksLicense =
+    q.includes('körkort') ||
+    q.includes('driving license') ||
+    q.includes('driving licence');
+  const asksOwnCar = q.includes('egen bil') || q.includes('tillgång till bil');
+
+  if ((asksLicense || asksOwnCar) && hasLicenseFact) {
+    if (isNegativeFact(f.license)) {
+      return { answer: 'nej', matched: true };
+    }
+    const asksSpecialClass =
+      /\b(ce|de|be|a1|a2|am|mc|c|d)\s*-?\s*körkort\b|lastbilskörkort|busskörkort|taxiförar/i.test(q);
+    if (asksLicense && !asksSpecialClass) {
+      return { answer: 'ja', matched: true };
+    }
+  }
+
+  if ((q.includes('truckkort') || q.includes('forklift')) && hasForkliftFact) {
+    if (isNegativeFact(f.forklift)) {
+      return { answer: 'nej', matched: true };
+    }
+    const asksSpecificTruckClass = /\b(a1|a2|a3|a4|b1|b2|b3|b4|c1|c2|d1|d2)\b/i.test(q);
+    if (!asksSpecificTruckClass) {
+      return { answer: 'ja', matched: true };
+    }
+  }
+
+  return { answer: null, matched: false };
+}
+
+export function findOptionIndexForAnswer(answerText, options = []) {
+  const norm = (s) => String(s || '').toLowerCase().replace(/[?!.,*]/g, '').replace(/\s+/g, ' ').trim();
+  const want = norm(answerText);
+  if (!want || !Array.isArray(options) || !options.length) return -1;
+
+  // 1. Exact text match always wins
+  const exactIdx = options.findIndex((o) => norm(o) === want);
+  if (exactIdx >= 0) return exactIdx;
+
+  // 2. Boolean options (Ja/Nej or Yes/No): match strictly by parsed polarity, never substring inside words like "jag"
+  const yesIdx = options.findIndex((o) => isBooleanOption(o, 'ja'));
+  const noIdx = options.findIndex((o) => isBooleanOption(o, 'nej'));
+  const polarity = parseBooleanAnswer(answerText);
+  if (options.length === 2 && yesIdx >= 0 && noIdx >= 0) {
+    if (polarity === 'ja') return yesIdx;
+    if (polarity === 'nej') return noIdx;
+    return -1;
+  }
+  if (polarity === 'nej' && noIdx >= 0 && want.length <= 6) {
+    return noIdx;
+  }
+  if (polarity === 'ja' && yesIdx >= 0 && want.length <= 5) {
+    return yesIdx;
+  }
+
+  // 3. Negative answer against non-boolean options (e.g. "Inget körkort", "Ingen erfarenhet"):
+  //    never match positive terms mentioned inside a negated explanation like "Nej, jag har inte B-körkort"
+  if (polarity === 'nej') {
+    const negOptIdx = options.findIndex((o) => /^(nej|no|inget|ingen|saknar|ej)\b/i.test(norm(o)));
+    if (negOptIdx >= 0) return negOptIdx;
+    return -1;
+  }
+
+  // 4. Whole-phrase match (Unicode word boundaries prevent "ja" matching "jag", "no" matching "another", etc.)
+  return options.findIndex((o) => {
+    const on = norm(o);
+    if (!on) return false;
+    return (
+      (want.length >= 2 && hasWholePhrase(on, want)) ||
+      (on.length >= 4 && want.length >= 4 && hasWholePhrase(want, on))
+    );
+  });
+}
+
 export function matchCustomQAForOptions(questionText, options = [], customQA = []) {
   const norm = (s) => String(s || '').toLowerCase().replace(/[?!.,*]/g, '').replace(/\s+/g, ' ').trim();
   const q = norm(questionText);
   if (!q) return null;
 
+  const yesIdx = options.findIndex((o) => isBooleanOption(o, 'ja'));
+  const noIdx = options.findIndex((o) => isBooleanOption(o, 'nej'));
+  const isBooleanPair = options.length === 2 && yesIdx >= 0 && noIdx >= 0;
+
   for (const qa of customQA || []) {
     const qn = norm(qa.q);
     if (qn.length < 5) continue;
     if (q.includes(qn) || qn.includes(q)) {
-      const wantedParts = String(qa.a || '')
+      const rawAnswer = String(qa.a || '').trim();
+      if (!rawAnswer) continue;
+
+      if (!options.length) {
+        return { matched: true, indices: [], textValue: rawAnswer };
+      }
+
+      // For 2-option Ja/Nej (or Yes/No) questions, decide strictly from the answer's leading boolean polarity.
+      // Never scan trailing Swedish explanation clauses like "jag har inte körkort" where "jag" contains "ja"!
+      if (isBooleanPair) {
+        const polarity = parseBooleanAnswer(rawAnswer);
+        if (polarity === 'ja') return { matched: true, indices: [yesIdx], textValue: '' };
+        if (polarity === 'nej') return { matched: true, indices: [noIdx], textValue: '' };
+        continue;
+      }
+
+      // For negated answers on multi-option questions (e.g. "Nej, jag har inte B-körkort"),
+      // only match an explicit negative option — never match positive terms after "inte"/"inget".
+      const polarity = parseBooleanAnswer(rawAnswer);
+      if (polarity === 'nej') {
+        const negIdx = findOptionIndexForAnswer(rawAnswer, options);
+        if (negIdx >= 0) {
+          return { matched: true, indices: [negIdx], textValue: '' };
+        }
+        continue;
+      }
+
+      const wantedParts = rawAnswer
         .split(/[,;|]/)
         .map((p) => norm(p))
         .filter(Boolean);
       if (!wantedParts.length) continue;
 
-      if (!options.length) {
-        return { matched: true, indices: [], textValue: String(qa.a).trim() };
+      // Pass 1: Exact option matches always take precedence
+      const exactIndices = [];
+      options.forEach((opt, idx) => {
+        const on = norm(opt);
+        if (!on) return;
+        if (wantedParts.some((w) => on === w)) {
+          exactIndices.push(idx);
+        }
+      });
+      if (exactIndices.length > 0) {
+        return { matched: true, indices: exactIndices, textValue: '' };
       }
 
-      const indices = [];
+      // Pass 2: Whole-phrase matches (Unicode word boundaries; short <=3 char options never match inside long prose)
+      const phraseIndices = [];
       options.forEach((opt, idx) => {
         const on = norm(opt);
         if (!on) return;
         for (const w of wantedParts) {
-          if (on === w || on.includes(w) || (w.length >= 4 && w.includes(on))) {
-            if (!indices.includes(idx)) indices.push(idx);
+          if (
+            (w.length >= 2 && hasWholePhrase(on, w)) ||
+            (on.length >= 4 && w.length >= 4 && hasWholePhrase(w, on))
+          ) {
+            if (!phraseIndices.includes(idx)) phraseIndices.push(idx);
           }
         }
       });
 
-      if (indices.length > 0) {
-        return { matched: true, indices, textValue: '' };
+      if (phraseIndices.length > 0) {
+        return { matched: true, indices: phraseIndices, textValue: '' };
       }
     }
   }
@@ -137,8 +302,12 @@ export function matchSelectAnswer(labelText, payload) {
   if (l.includes('tilltal')) return f.salutation || 'Herr';
   if (l.includes('var hittade du') || l.includes('källa')) return f.source || 'Arbetsförmedlingen';
   if (l.includes('arbetstillstånd') || l.includes('rätt att arbeta')) return f.workPermit || 'Ja';
-  if (l.includes('körkort')) return String(f.license || '').toLowerCase().includes('inget') ? 'Nej' : 'Ja';
-  if (l.includes('truckkort')) return String(f.forklift || '').toLowerCase().includes('inget') ? 'Nej' : 'Ja';
+  if (l.includes('körkort') || l.includes('driving license') || l.includes('driving licence')) {
+    return isNegativeFact(f.license) ? 'Nej' : 'Ja';
+  }
+  if (l.includes('truckkort') || l.includes('forklift')) {
+    return isNegativeFact(f.forklift) ? 'Nej' : 'Ja';
+  }
 
   for (const qa of payload?.customQA || []) {
     const qn = norm(qa.q).replace(/[?!.,]/g, '');
@@ -153,22 +322,39 @@ export function decideBooleanAnswer(questionText, payload) {
   const f = payload?.facts || {};
   const ax = payload?.axfoodQuestionnaire || {};
 
-  // 1. User's explicit AI memory (customQA) always takes highest priority
+  // 0. Structured Profile Settings (Körkort / Truckkort) are authoritative for direct yes/no checks
+  const factAuth = decideAuthoritativeFactBoolean(q, payload);
+  if (factAuth.matched) return factAuth;
+
+  // 1. User's explicit AI memory (customQA) takes highest priority for all other questions
   for (const qa of payload?.customQA || []) {
     const qn = norm(qa.q).replace(/[?!.,]/g, '');
     if (qn.length >= 6 && (q.includes(qn) || qn.includes(q))) {
-      const a = norm(qa.a);
-      if (a.startsWith('nej') || a === 'no' || a === 'false') return { answer: 'nej', matched: true };
-      if (a.startsWith('ja') || a === 'yes' || a === 'true') return { answer: 'ja', matched: true };
+      const polarity = parseBooleanAnswer(qa.a);
+      if (polarity) return { answer: polarity, matched: true };
     }
   }
 
-  // 2. Fact-based checks
-  if (q.includes('körkort') || q.includes('driving license') || q.includes('egen bil') || q.includes('tillgång till bil')) {
-    return { answer: String(f.license || '').toLowerCase().includes('inget') ? 'nej' : 'ja', matched: true };
+  // 2. Fact-based checks (safe defaults: empty/missing license or forklift never claims 'ja')
+  if (
+    q.includes('körkort') ||
+    q.includes('driving license') ||
+    q.includes('driving licence') ||
+    q.includes('egen bil') ||
+    q.includes('tillgång till bil')
+  ) {
+    if (isNegativeFact(f.license)) return { answer: 'nej', matched: true };
+    const specialMatch = q.match(/\b(ce|de|be|a1|a2|am|mc|c|d)\s*-?\s*körkort\b/i);
+    if (specialMatch || /lastbilskörkort|busskörkort|taxiförar/i.test(q)) {
+      const reqClass = specialMatch?.[1]?.toLowerCase();
+      if (!reqClass || !new RegExp(`\\b${reqClass}\\b`, 'i').test(norm(f.license))) {
+        return { answer: 'nej', matched: true };
+      }
+    }
+    return { answer: 'ja', matched: true };
   }
   if (q.includes('truckkort') || q.includes('forklift')) {
-    return { answer: String(f.forklift || '').toLowerCase().includes('inget') ? 'nej' : 'ja', matched: true };
+    return { answer: isNegativeFact(f.forklift) ? 'nej' : 'ja', matched: true };
   }
   if (q.includes('dagligvaruhandel')) {
     return { answer: String(ax.groceryExperience || '').toLowerCase().includes('ingen') ? 'nej' : 'ja', matched: true };
@@ -191,16 +377,16 @@ export function decideBooleanAnswer(questionText, payload) {
 
   // 3b. Axfood / retail shift preferences from profile
   if (q.includes('tidig morgon') || q.includes('06:00') || q.includes('kl 06')) {
-    return { answer: String(ax.earlyMorningFrom06 || 'Ja').toLowerCase().startsWith('nej') ? 'nej' : 'ja', matched: true };
+    return { answer: parseBooleanAnswer(ax.earlyMorningFrom06 || 'Ja') === 'nej' ? 'nej' : 'ja', matched: true };
   }
   if (q.includes('dagtid')) {
-    return { answer: String(ax.daytime || 'Ja').toLowerCase().startsWith('nej') ? 'nej' : 'ja', matched: true };
+    return { answer: parseBooleanAnswer(ax.daytime || 'Ja') === 'nej' ? 'nej' : 'ja', matched: true };
   }
   if (q.includes('kväll')) {
-    return { answer: String(ax.evenings || 'Ja').toLowerCase().startsWith('nej') ? 'nej' : 'ja', matched: true };
+    return { answer: parseBooleanAnswer(ax.evenings || 'Ja') === 'nej' ? 'nej' : 'ja', matched: true };
   }
   if (q.includes('helg')) {
-    return { answer: String(ax.weekends || 'Ja').toLowerCase().startsWith('nej') ? 'nej' : 'ja', matched: true };
+    return { answer: parseBooleanAnswer(ax.weekends || 'Ja') === 'nej' ? 'nej' : 'ja', matched: true };
   }
 
   // 4. Positive profile-backed checks
@@ -526,17 +712,20 @@ async function fillSelectsDeterministic(frame, payload, pushStep) {
   for (const s of selects) {
     const wanted = matchSelectAnswer(s.label, payload);
     if (!wanted) continue;
-    const wNorm = norm(wanted);
-    const wShort = wNorm.startsWith('ja') ? 'ja' : wNorm.startsWith('nej') ? 'nej' : wNorm;
+    const validOpts = s.options.filter((o) => norm(o.value) || norm(o.text));
+    if (!validOpts.length) continue;
+
     let chosen = null;
-    for (const opt of s.options) {
-      const ot = norm(opt.text);
-      const ov = norm(opt.value);
-      if (!ov && !ot) continue;
-      if (ot === wNorm || ov === wNorm || ot.includes(wNorm) || (wShort.length <= 3 && ot === wShort)) {
-        chosen = opt.value;
-        break;
-      }
+    const wNorm = norm(wanted);
+    const byVal = validOpts.find((o) => norm(o.value) === wNorm);
+    if (byVal) {
+      chosen = byVal.value;
+    } else {
+      const idx = findOptionIndexForAnswer(
+        wanted,
+        validOpts.map((o) => o.text)
+      );
+      if (idx >= 0) chosen = validOpts[idx].value;
     }
     if (chosen !== null) toApply.push({ index: s.index, value: chosen });
   }
@@ -1448,15 +1637,9 @@ async function solveAllScreeningQuestionsHybrid(page, payload, pushStep, unanswe
   const frameByQid = new Map();
   let ruleAnsweredTotal = 0;
 
-  const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
-  const isBooleanMatch = (optText, wanted) => {
-    const t = norm(optText);
-    if (wanted === 'ja') return t === 'ja' || t === 'yes' || t.startsWith('ja,') || t.startsWith('ja ');
-    if (wanted === 'nej') return t === 'nej' || t === 'no' || t.startsWith('nej,') || t.startsWith('nej ');
-    return false;
-  };
+  const isBooleanMatch = (optText, wanted) => isBooleanOption(optText, wanted);
 
-  // Pass 1: Extract unanswered questions across all frames and solve deterministic matches (customQA + boolean rules)
+  // Pass 1: Extract unanswered questions across all frames and solve deterministic matches (authoritative facts + customQA + boolean rules)
   for (let fIdx = 0; fIdx < frames.length; fIdx++) {
     const frame = frames[fIdx];
     const extracted = await extractUnansweredQuestionsInFrame(frame, fIdx, passIdx);
@@ -1464,6 +1647,23 @@ async function solveAllScreeningQuestionsHybrid(page, payload, pushStep, unanswe
 
     for (const q of extracted) {
       frameByQid.set(q.id, frame);
+
+      // Priority 0: Structured Profile Settings (Körkort / Truckkort) on 2-option Ja/Nej radios
+      if (q.type === 'radio' && q.options.length === 2) {
+        const hasYesNo =
+          q.options.some((o) => isBooleanMatch(o, 'ja')) &&
+          q.options.some((o) => isBooleanMatch(o, 'nej'));
+        if (hasYesNo) {
+          const authFact = decideAuthoritativeFactBoolean(q.question, payload);
+          if (authFact.matched && authFact.answer) {
+            const idx = q.options.findIndex((o) => isBooleanMatch(o, authFact.answer));
+            if (idx >= 0) {
+              deterministicActions.push({ id: q.id, type: 'radio', indices: [idx] });
+              continue;
+            }
+          }
+        }
+      }
 
       // Priority A: Exact customQA match against options or text
       const qaMatch = matchCustomQAForOptions(q.question, q.options, payload.customQA || []);
@@ -1853,13 +2053,6 @@ async function solveCustomComboboxesOnPage(page, payload, pushStep, unansweredOu
   const placeholderRx =
     /^(|vänligen\s+välj(\s+ett\s+alternativ)?|välj(\s+ett\s+alternativ|\s+alternativ)?\.{0,3}|select(\s+an?\s+option|\s+one)?\.{0,3}|choose(\s+an?\s+option)?\.{0,3}|please\s+select|ingen\s+vald|inget\s+valt|ingen\s+markering|no\s+selection|make\s+a\s+selection|-+|—+)$/i;
   const skipLabelRx = /cookie|språk på sidan|site language|landskod|dial code|country code|telefonkod/i;
-  const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
-  const isBoolOpt = (optText, wanted) => {
-    const t = norm(optText);
-    if (wanted === 'ja') return t === 'ja' || t === 'yes' || t.startsWith('ja,') || t.startsWith('ja ');
-    if (wanted === 'nej') return t === 'nej' || t === 'no' || t.startsWith('nej,') || t.startsWith('nej ');
-    return false;
-  };
 
   for (let fIdx = 0; fIdx < page.frames().length; fIdx++) {
     const frame = page.frames()[fIdx];
@@ -2028,31 +2221,40 @@ async function solveCustomComboboxesOnPage(page, payload, pushStep, unansweredOu
       let chosenIdx = -1;
       let aiReason = '';
 
+      // Priority 0: Authoritative Profile Settings (Körkort / Truckkort) on 2-option Ja/Nej comboboxes
+      if (optionTexts.length === 2) {
+        const hasYesNo = optionTexts.some((o) => isBooleanOption(o, 'ja')) && optionTexts.some((o) => isBooleanOption(o, 'nej'));
+        if (hasYesNo) {
+          const authFact = decideAuthoritativeFactBoolean(meta.label, payload);
+          if (authFact.matched && authFact.answer) {
+            chosenIdx = optionTexts.findIndex((o) => isBooleanOption(o, authFact.answer));
+          }
+        }
+      }
+
       // Priority A: customQA (searches ALL options including 100+ country lists)
-      const qaHit = matchCustomQAForOptions(meta.label, optionTexts, payload.customQA || []);
-      if (qaHit?.matched && qaHit.indices.length) {
-        chosenIdx = qaHit.indices[0];
+      if (chosenIdx < 0) {
+        const qaHit = matchCustomQAForOptions(meta.label, optionTexts, payload.customQA || []);
+        if (qaHit?.matched && qaHit.indices.length) {
+          chosenIdx = qaHit.indices[0];
+        }
       }
 
       // Priority B: deterministic select rules (e.g. "Sverige" at idx 79, "Personnummer", "Nej")
       if (chosenIdx < 0) {
         const ruleAns = matchSelectAnswer(meta.label, payload);
         if (ruleAns) {
-          const want = norm(ruleAns);
-          chosenIdx = optionTexts.findIndex((o) => norm(o) === want);
-          if (chosenIdx < 0) {
-            chosenIdx = optionTexts.findIndex((o) => norm(o).includes(want) || want.includes(norm(o)));
-          }
+          chosenIdx = findOptionIndexForAnswer(ruleAns, optionTexts);
         }
       }
 
       // Priority C: 2-option Ja/Nej boolean rules
       if (chosenIdx < 0 && optionTexts.length === 2) {
-        const hasYesNo = optionTexts.some((o) => isBoolOpt(o, 'ja')) && optionTexts.some((o) => isBoolOpt(o, 'nej'));
+        const hasYesNo = optionTexts.some((o) => isBooleanOption(o, 'ja')) && optionTexts.some((o) => isBooleanOption(o, 'nej'));
         if (hasYesNo) {
           const decision = decideBooleanAnswer(meta.label, payload);
           if (decision.matched && decision.answer) {
-            chosenIdx = optionTexts.findIndex((o) => isBoolOpt(o, decision.answer));
+            chosenIdx = optionTexts.findIndex((o) => isBooleanOption(o, decision.answer));
           }
         }
       }
